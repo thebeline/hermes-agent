@@ -124,5 +124,4 @@ describe('withoutCoveredAssistantPrefix', () => {
     // narration newly arriving after it in that same live bubble.
     expect(withoutCoveredAssistantPrefix(durable, local)).toEqual([assistant([newReasoning], 'live')])
   })
-
 })
