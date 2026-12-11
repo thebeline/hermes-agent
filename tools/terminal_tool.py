@@ -149,6 +149,7 @@ from approval.gate import (
     check_all_command_guards as _check_all_guards_impl,
     check_preconfirmed_command_guards as _check_preconfirmed_guards,
 )
+from approval.smart import guardian_working_directory
 
 
 def _docker_volume_uses_host_path(volume_spec: str) -> bool:
@@ -1775,7 +1776,10 @@ def terminal_tool(
             _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key)
             # Pre-exec security checks (floors + dangerous command detection);
             # force: the caller already vetted the command; the floor still runs.
-            verdict = _run_approval_guards(command, env_type, plan.config, force=force)
+            # A model-chosen workdir must not redefine the reviewer's project boundary.
+            tracked_cwd = get_session_cwd(cwd_key) if env_type == "local" and not workdir else None
+            with guardian_working_directory(tracked_cwd):
+                verdict = _run_approval_guards(command, env_type, plan.config, force=force)
             if env is None:  # the stand-in had no backend to read a script the command names from; read it now
                 env = _acquire_env(plan, task_id)
                 _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key)
