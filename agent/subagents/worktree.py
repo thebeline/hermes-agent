@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from hermes_cli._subprocess_compat import harden_git_argv, noninteractive_git_env
+from hermes_cli.worktree_ops import _copy_worktree_includes, _include_symlink_paths
 from utils.git import run_git
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,7 @@ def create_subagent_worktree(parent_cwd: Optional[str], subagent_id: Optional[st
         # Common on repos with zero commits (unborn HEAD) — degrade silently.
         logger.warning("subagent worktree: git worktree add failed: %s", result.stderr.strip())
         return None
+    _copy_worktree_includes(repo_root, wt_path)
     logger.info("subagent worktree created: %s (branch %s)", wt_path, branch)
     from hermes_cli.worktree_registry import record_worktree_repo
     record_worktree_repo(repo_root)
@@ -138,6 +140,18 @@ def unproven_worktree_payload(info: dict[str, str], reason: str) -> dict[str, An
     return mark_worktree_payload_unproven(_base_payload(info), reason)
 
 
+def _status_has_work(status_z: str, path: str, repo_root: str) -> bool:
+    """Exclude include-directory links that Git reports despite a directory-only ignore."""
+    entries = [entry for entry in status_z.split("\0") if entry]
+    if not entries:
+        return False
+    if not repo_root or any(not entry.startswith("?? ") for entry in entries):
+        return True
+    links = _include_symlink_paths(path, repo_root)
+    untracked = [entry[3:] for entry in entries]
+    return any(rel not in links or not (Path(path) / rel).is_dir() for rel in untracked)
+
+
 def finalize_subagent_worktree(info: dict[str, str], *, prune: bool = True) -> dict[str, Any]:
     """Inspect (and possibly prune) a child worktree after the child finishes.
 
@@ -163,13 +177,14 @@ def finalize_subagent_worktree(info: dict[str, str], *, prune: bool = True) -> d
         return mark_worktree_payload_unproven(payload, "filter discovery failed", unmeasured="dirty")
     failed, unmeasured = [], []
     probes = (("commits", "rev-list", ["rev-list", "--count", f"{base_commit}..HEAD"],
-               lambda s: int(s or 0)),
-              ("dirty", "status", ["status", "--porcelain", "--untracked-files=normal"], bool))
+               lambda s: int(s.strip() or 0)),
+              ("dirty", "status", ["status", "--porcelain", "-z", "--untracked-files=normal"],
+               lambda s: _status_has_work(s, path, info.get("repo_root", ""))))
     try:
         for field, label, args, parse in probes:
             res = _run_git(args, cwd=path, env=probe[1], git=probe[0])
             if res.returncode == 0:
-                payload[field] = parse(res.stdout.strip())
+                payload[field] = parse(res.stdout)
             else:
                 failed.append(f"{label} exit {res.returncode}: {res.stderr.strip()[:200]}")
                 unmeasured.append(field)
