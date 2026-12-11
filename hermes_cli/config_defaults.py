@@ -1599,24 +1599,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     # Approvals for dangerous commands.
     # mode: manual (always prompt) | smart (aux LLM auto-approves low-risk) | off (= --yolo)
-    # cron_mode / single_query_mode / unattended_mode: deny | approve — what to do when a
+    # cron_mode / single_query_mode / unattended_mode: deny | smart | approve — what to do when a
     #   cron job, a -q session (HERMES_INTERACTIVE=1 but nobody to answer), an unattended platform
     #   (webhook, msgraph_webhook, api_server) or a Kanban/process/delegation wake turn hits one. deny
     #   blocks instantly (and, except a person's own -q, refuses gh pr merge, gh api writes, a push to main) instead of
-    #   waiting out the timeout and failing closed.
+    #   waiting out the timeout and failing closed. smart sends flagged commands and execute_code scripts to the
+    #   guardian under smart_policy_strict and runs them only on APPROVE; everything deny refuses otherwise
+    #   (remote repository writes, plugin and protected-write approvals) is still refused. Stacked contexts:
+    #   deny > smart > approve.
     # timeout: seconds before an unanswered prompt fails closed (CLI and gateway). 60s
     #   proved too tight for Telegram/Discord push notifications, hence 300.
     "approvals": {
-        # single_query_mode — what to do when a single-query (-q) session hits a dangerous command. -q runs
-        # export HERMES_INTERACTIVE=1 (for interactive sudo prompts) but have NO user waiting to answer
-        # approval prompts — an unanswered prompt just waits the full timeout then fails closed, so the
-        # agent is forced to work around the block (often via execute_code). This setting makes that intent
-        # explicit: deny    — block the command and let the agent find another way (default, safe; mirrors
-        # cron_mode deny) approve — auto-approve all dangerous commands in single-query mode These surfaces
-        # bind a session platform like chat gateways do, but have no send_exec_approval and no /approve
-        # channel — a pending approval there just blocks for the full timeout with nobody to answer (#37284,
-        # #87509): deny    — block the command instantly and let the agent find another way (default, safe;
-        # mirrors cron_mode deny) approve — auto-approve all dangerous commands on unattended platforms
+        # cron_mode / single_query_mode / unattended_mode are documented in the block above: a -q run or an
+        # unattended platform has nobody to answer a prompt, so these resolve at once (#37284, #87509).
         "mode": "smart",
         "timeout": 300,
         "discord_prompt_timeout": 300,  # Discord buttons stay clickable (min 30 s, cap MAX_SAFE_TIMEOUT_S)
@@ -1626,6 +1621,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Extra rules appended to the smart-approval guardian's SYSTEM prompt, e.g. "Always ESCALATE
         # commands touching /etc".
         "smart_policy": "",
+        # Replaces the strict standard the guardian applies for a `smart` cron/single_query/unattended mode
+        # (empty: the built-in text, APPROVE only clearly safe project-confined operations).
+        "smart_policy_strict": "",
         # After this many consecutive guardian DENYs in a session, the deny message escalates to a
         # hard-stop (report to user / ask for /approve). Approval resets; 0 off.
         "denial_breaker_threshold": 3,

@@ -145,6 +145,7 @@ from approval.gate import (
     check_all_command_guards as _check_all_guards_impl,
     check_preconfirmed_command_guards as _check_preconfirmed_guards,
 )
+from approval.smart import guardian_working_directory
 
 
 def _docker_volume_uses_host_path(volume_spec: str) -> bool:
@@ -1764,9 +1765,10 @@ def terminal_tool(
                     "(process-identity probe wedged); the command was not run. Retry the call.",
                     status="error",
                 ))
-            # Pre-exec security checks (floors + dangerous command detection);
-            # force: the caller already vetted the command; the floor still runs.
-            verdict = _run_approval_guards(command, env_type, plan.config, force=force)
+            # A model-chosen workdir must not redefine the reviewer's project boundary.
+            tracked_cwd = get_session_cwd(cwd_key) if env_type == "local" and not workdir else None
+            with guardian_working_directory(tracked_cwd):
+                verdict = _run_approval_guards(command, env_type, plan.config, force=force)
 
             pty_disabled = pty and _command_requires_pipe_stdin(command)
             if plan.promoted_from_foreground_timeout is not None:

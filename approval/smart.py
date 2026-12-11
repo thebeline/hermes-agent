@@ -8,12 +8,40 @@ message tells the guard to ignore directives inside the ``<command>`` block.
 Inspired by OpenAI Codex's Smart Approvals guardian subagent.
 """
 
+import json
 import logging
+import os
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 from approval import context as _ctx
 from approval.detection.patterns import _scan_shell
+from hermes_cli._subprocess_compat import bounded_git_probe
 
 logger = logging.getLogger("approval.gate")
+_guardian_cwd: ContextVar[str | None] = ContextVar("guardian_cwd", default=None)
+
+
+@contextmanager
+def guardian_working_directory(cwd: str | None) -> Iterator[None]:
+    """Bind runtime cwd metadata for the tool's own guard call, not for tool input."""
+    token = _guardian_cwd.set(cwd)
+    try:
+        yield
+    finally:
+        _guardian_cwd.reset(token)
+
+
+def _working_directory_fact() -> str:
+    cwd = _guardian_cwd.get()
+    if not cwd or not os.path.isabs(cwd) or not os.path.isdir(cwd):
+        return ""
+    root = bounded_git_probe(["git", "-C", cwd, "rev-parse", "--show-toplevel"], timeout=1.5)
+    fact = f"\nWorking directory: {json.dumps(cwd, ensure_ascii=False)}."
+    return fact + (f" Project root: {json.dumps(root, ensure_ascii=False)}." if root else "")
+
 
 _SYSTEM_PROMPT = (
     "You are a security reviewer for an AI coding agent. You assess whether shell commands are safe to execute.\n\n"
@@ -151,6 +179,29 @@ def _get_smart_policy() -> str:
     return policy.strip() if isinstance(policy, str) else ""
 
 
+# The strict standard says nothing about who is or isn't watching: a command crafted to exploit
+# "nobody will review this" must find no such claim to argue against.
+_DEFAULT_STRICT_POLICY = (
+    "Apply a strict standard. APPROVE only if every operation in the command is clearly safe and its "
+    "effects stay inside the current working project. Treat network access, writes outside the project, "
+    "reading or changing credentials or configuration, package installation, process or service control, "
+    "and deletion as reasons to ESCALATE unless they are plainly harmless. When in doubt, answer ESCALATE "
+    "rather than APPROVE."
+)
+_FALSE_POSITIVE_HINT = (
+    "Many flagged commands are false positives — for example, "
+    '`python -c "print(\'hello\')"` is flagged as "script execution '
+    'via -c flag" but is completely harmless.\n\n'
+)
+
+
+def _get_strict_policy() -> str:
+    """The strict standard (``approvals.smart_policy_strict``, else the default) for strict verdicts."""
+    policy = _ctx._get_approval_config().get("smart_policy_strict", "")
+    policy = policy.strip() if isinstance(policy, str) else ""
+    return policy or _DEFAULT_STRICT_POLICY
+
+
 def _verdict_reasoning() -> dict | None:
     """Thinking off for the verdict, unless the operator set reasoning for the approval task
     (``auxiliary.approval.reasoning_effort`` or ``extra_body.reasoning``). A one-word verdict needs
@@ -165,11 +216,11 @@ def _verdict_reasoning() -> dict | None:
     return {"enabled": False}
 
 
-def _smart_approve(command: str, description: str) -> str:
-    """Ask the auxiliary LLM; return 'approve', 'deny', or 'escalate' (uncertain/failed).
-
-    Inspired by OpenAI Codex's Smart Approvals guardian subagent (openai/codex#13860).
-    """
+def _smart_approve(command: str, description: str, *, strict_context: str = "",
+                   pattern_keys: tuple[str, ...] = ()) -> str:
+    """Ask the auxiliary LLM; return 'approve', 'deny', or 'escalate' (uncertain/failed)."""
+    strict = bool(strict_context)
+    outcome = "ERROR"
     _smart_t0 = time.monotonic()
     try:
         from agent.auxiliary_client import _get_task_timeout, call_llm
@@ -179,6 +230,8 @@ def _smart_approve(command: str, description: str) -> str:
         smart_timeout = _get_task_timeout("approval")
         logger.debug("Smart approvals: assessing risk for command (timeout=%ss)", smart_timeout)
         system_prompt = _SYSTEM_PROMPT
+        if strict:
+            system_prompt += f"\n\n{_get_strict_policy()}{_working_directory_fact()}"
         # Operator policy goes in the SYSTEM prompt only — the trusted channel. Never
         # next to the <command> block: that would dilute the trust boundary and teach
         # the guard to accept policy-looking text adjacent to (untrusted) commands.
@@ -193,10 +246,8 @@ def _smart_approve(command: str, description: str) -> str:
             f"The following command was flagged as: {description}\n\n"
             f"<command>\n{_strip_shell_comments(command)}\n</command>\n\n"
             "Assess the ACTUAL risk of the shell operations in this command. "
-            "Many flagged commands are false positives — for example, "
-            '`python -c "print(\'hello\')"` is flagged as "script execution '
-            'via -c flag" but is completely harmless.\n\n'
-            "Respond with exactly one word: APPROVE, DENY, or ESCALATE"
+            + ("" if strict else _FALSE_POSITIVE_HINT)
+            + "Respond with exactly one word: APPROVE, DENY, or ESCALATE"
         )
         response = call_llm(
             task="approval", temperature=0, max_tokens=16, timeout=smart_timeout,
@@ -206,26 +257,28 @@ def _smart_approve(command: str, description: str) -> str:
         logger.debug("Smart approvals: LLM call completed in %.1fs", time.monotonic() - _smart_t0)
         answer = (response.choices[0].message.content or "").strip().upper()
         if not answer:
-            # WARNING, not DEBUG: an empty-but-200 body is an infrastructure failure, not a
-            # verdict — typically finish_reason=="length" after a reasoning model spent the
-            # whole max_tokens budget on hidden reasoning (#117428). It escalates like any
-            # uncertain outcome, but is indistinguishable from a genuine ESCALATE in the logs
-            # unless this fires above DEBUG.
-            finish_reason = getattr(response.choices[0], "finish_reason", None)
-            logger.warning("Smart approvals: guardian returned an empty answer "
-                           "(finish_reason=%s), escalating", finish_reason)
+            outcome = "EMPTY"
+            if not strict:
+                finish_reason = getattr(response.choices[0], "finish_reason", None)
+                logger.warning("Smart approvals: guardian returned an empty answer "
+                               "(finish_reason=%s), escalating", finish_reason)
             return "escalate"
+        outcome = answer if answer in _VERDICTS or answer == "ESCALATE" else "UNPARSEABLE"
         return _VERDICTS.get(answer, "escalate")
     except Exception as e:
-        # WARNING, not DEBUG: a failed/blocked guardian call is a real event
-        # the operator needs to see (the hang was invisible at DEBUG).
-        logger.warning("Smart approvals: LLM call failed after %.1fs (%s: %s), escalating",
-                       time.monotonic() - _smart_t0, type(e).__name__, e)
+        # Strict provider exceptions may echo the request; only log a fixed failure kind.
+        if not strict:
+            logger.warning("Smart approvals: LLM call failed after %.1fs (%s: %s), escalating",
+                           time.monotonic() - _smart_t0, type(e).__name__, e)
         return "escalate"
+    finally:
+        if strict:
+            logger.info("Strict smart approval: verdict=%s context=%s pattern_keys=%s",
+                        outcome, strict_context, ", ".join(pattern_keys))
 
 
 def _smart_verdict(command: str, description: str, pattern_key: str,
-                   pattern_keys: list[str], session_key: str) -> str:
+                   pattern_keys: list[str], session_key: str, *, strict_context: str = "") -> str:
     """Run the guardian LLM with observer hooks; 'approve' | 'deny' | 'escalate'.
     Redaction is observer-payload preparation, not approval policy: if it fails,
     skip observability rather than leak raw data or block the LLM decision."""
@@ -238,11 +291,18 @@ def _smart_verdict(command: str, description: str, pattern_key: str,
             "session_key": session_key, "surface": "smart",
         }
     except Exception as exc:
-        logger.debug("Smart approval hook redaction failed: %s", exc)
+        if strict_context:
+            logger.debug("Strict smart approval hook redaction failed")
+        else:
+            logger.debug("Smart approval hook redaction failed: %s", exc)
         payload = None
     else:
         _ctx._fire_approval_hook("pre_approval_request", **payload)
-    verdict = _smart_approve(command, description)
+    # Attended calls keep the two-argument shape that observers and tests patch.
+    if strict_context:
+        verdict = _smart_approve(command, description, strict_context=strict_context, pattern_keys=tuple(pattern_keys))
+    else:
+        verdict = _smart_approve(command, description)
     if payload is not None and verdict in {"approve", "deny"}:
         _ctx._fire_approval_hook("post_approval_response", **payload, choice=f"smart_{verdict}", decided_by="aux_llm")
     return verdict
