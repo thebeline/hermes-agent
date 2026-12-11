@@ -45,6 +45,13 @@ describe('isLikelyProseCodeBlock', () => {
     expect(isLikelyProseCodeBlock('ts', 'const value = { bunny: true };\nreturn value')).toBe(false)
   })
 
+  it('keeps a bash fence with a bullet and prose lines at both gates', () => {
+    const body = ['- Check the installer first', 'Then run setup.', 'Watch the logs until it exits.'].join('\n')
+
+    expect(isLikelyProseFence('bash', body)).toBe(false)
+    expect(isLikelyProseCodeBlock('bash', body)).toBe(false)
+  })
+
   it('keeps an SSH config block fenced (regression: rendered as flat prose)', () => {
     const ssh = ['Host 192.168.0.159', '    HostName 192.168.0.159', '    User teknium', '    Port 22'].join('\n')
 
