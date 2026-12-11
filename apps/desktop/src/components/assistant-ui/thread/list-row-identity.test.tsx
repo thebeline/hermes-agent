@@ -342,7 +342,7 @@ describe('transcript row identity', () => {
     // The answer the reader opened stays open; the steered answer stays as it was.
     expect(foldsOpen(container)).toEqual(['true', 'false'])
     expect(container.textContent).toContain('First echo.')
-    expect(container.textContent).not.toContain('Second echo.')
+    expect(container.textContent).toContain('Second echo.')
     expect(container.textContent).toContain('Both echoes ran reread')
   })
 

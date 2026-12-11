@@ -6,7 +6,7 @@ import { toChatMessages } from '@/lib/chat-messages'
 import { toRuntimeMessage } from '@/lib/chat-runtime'
 import type { SessionMessage } from '@/types/hermes'
 
-import { stubThreadEnvironment, ThreadRuntime } from '../test-utils'
+import { assistantMessage, stubThreadEnvironment, ThreadRuntime, userMessage } from '../test-utils'
 
 import { Thread } from '.'
 
@@ -114,4 +114,62 @@ it('ends the response at a real user prompt or unrelated system event', () => {
 
   expect(container.querySelectorAll('[data-slot="aui_turn-pair"]')).toHaveLength(2)
   expect(container.querySelectorAll('[data-slot="aui_msg-actions"]')).toHaveLength(3)
+})
+
+it.each(['separate bubbles', 'one mixed bubble'])('keeps the report visible after the work folds in %s', shape => {
+  const report = 'All checks passed.\n\nThe report is ready for review.'
+  const final = 'Download verified.'
+  const prose = { type: 'text', text: report } as const
+  const work = [
+    { type: 'reasoning', text: 'Check the archive.' },
+    {
+      type: 'tool-call',
+      toolCallId: `verify-${shape}`,
+      toolName: 'terminal',
+      args: { command: 'sha256sum report.zip' },
+      argsText: '{"command":"sha256sum report.zip"}',
+      result: { output: 'checksum  report.zip', exit_code: 0 }
+    }
+  ] as const
+  const answer = { type: 'text', text: final } as const
+  const contents = shape === 'separate bubbles' ? [[prose], work, [answer]] : [[prose, ...work, answer]]
+  const messages: ThreadMessage[] = [
+    userMessage(`prompt-${shape}`, 'Write and verify the report.'),
+    ...contents.map((content, index): ThreadMessage => ({
+      ...assistantMessage(),
+      id: `verify-${shape}-${index}`,
+      role: 'assistant',
+      content,
+      status: { type: 'complete', reason: 'stop' },
+      metadata: {
+        unstable_state: null,
+        unstable_annotations: [],
+        unstable_data: [],
+        steps: [],
+        custom: index === contents.length - 1 ? { durationS: 12 } : {}
+      }
+    }))
+  ]
+  const { container, getByRole, getByText } = render(
+    <ThreadRuntime messages={messages}>
+      <Thread />
+    </ThreadRuntime>
+  )
+
+  const summary = getByRole('button', { name: 'Worked for 12s' })
+  expect(summary.getAttribute('aria-expanded')).toBe('false')
+  for (const paragraph of report.split('\n\n')) {
+    // jsdom does not load transcript CSS. The mark hides the entire bubble.
+    const bubble = getByText(paragraph).closest('[data-role="assistant"]')
+    expect(bubble).not.toBeNull()
+    expect(bubble?.querySelector('[data-slot="aui_work-folded-message"]')).toBeNull()
+  }
+  expect(getByText(final)).toBeTruthy()
+  expect(container.textContent).not.toContain('Check the archive.')
+  expect(container.textContent).not.toContain('sha256sum')
+
+  fireEvent.click(summary)
+  expect(container.textContent).toContain('Check the archive.')
+  expect(container.textContent).toContain('sha256sum')
+  expect(container.textContent).toContain('The report is ready for review.')
 })
