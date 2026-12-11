@@ -1,4 +1,4 @@
-import { useAui, useAuiState } from '@assistant-ui/react'
+import { useAuiState } from '@assistant-ui/react'
 import { createContext, type ReactNode, use } from 'react'
 
 import { ranOnUserDevice, UserDeviceMark } from '@/components/assistant-ui/tool/user-device-badge'
@@ -6,21 +6,12 @@ import { SCAFFOLD_LABEL_CLASS, ScaffoldRow } from '@/components/chat/scaffold-ro
 import { useI18n } from '@/i18n'
 import { isSilentTool, isVisibleWhenWorkFolded } from '@/lib/tool-render-class'
 
+import { contentHasVisibleText } from './content'
+
 /**
- * A finished turn's work folds into one line.
- *
- * While the agent works, every thought and tool call is its own one-line row,
- * with whatever it said between them. Once the turn settles, all of that folds
- * into a single "Worked for 1m 3s" line above the answer; opening it brings the
- * rows back, and each row still opens onto its command and output.
- *
- * "Work" is everything up to the turn's last thought or tool call, across every
- * bubble the turn spans (the live view spreads one turn over several bubbles,
- * history folds it into one, and both have to agree). The prose after that is
- * the answer and stays put. A thought or call that lands after the answer (a
- * late reasoning or tool event) folds too, but never takes the answer with it,
- * whether it arrives in a bubble of its own or history appends it to the
- * answer's bubble.
+ * A finished turn's reasoning and tool rows fold into one "Worked for" line.
+ * Assistant prose stays in place, including narration between work rows.
+ * Live and reloaded views share the same fold even when a turn spans multiple bubbles.
  */
 
 /** One message of a response, as the fold needs it. */
@@ -43,11 +34,11 @@ export interface TurnWorkRow {
   durationS?: number
 }
 
-/** Every part of a message that lies wholly before the turn's last piece of work. */
+/** A work cutoff that covers the whole message, not just a range of parts. */
 export const ALL_PARTS = Number.MAX_SAFE_INTEGER
 
 export interface TurnWorkFold {
-  /** Per message id: parts at or below this index are work, the rest are the answer. */
+  /** Per message id: work can fold at or below this index. Prose never folds. */
   cutoffs: Readonly<Record<string, number>>
   /** Per answer message id holding late work after its text: parts past this index (the answer text) fold too. */
   lateAfter: Readonly<Record<string, number>>
@@ -257,7 +248,9 @@ function cutoffFor(fold: FoldState | null, messageId: string): number {
 export function workFolded(fold: FoldParts, messageId: string, index: number): boolean {
   const answerAt = fold.lateAfter[messageId]
 
-  return index <= (fold.cutoffs[messageId] ?? -1) || (answerAt !== undefined && Number.isFinite(index) && index > answerAt)
+  return (
+    index <= (fold.cutoffs[messageId] ?? -1) || (answerAt !== undefined && Number.isFinite(index) && index > answerAt)
+  )
 }
 
 /** Whether the part (or part group) starting at `index` is folded away right now. */
@@ -279,24 +272,13 @@ export function FoldedMessageMark(): ReactNode {
 
   const keepsSomething = useAuiState(
     s =>
-      s.message.status?.type === 'incomplete' ||
-      s.message.content.some(part => part.type === 'tool-call' && isVisibleWhenWorkFolded(part.toolName))
+      whole &&
+      (s.message.status?.type === 'incomplete' ||
+        contentHasVisibleText(s.message.content) ||
+        s.message.content.some(part => part.type === 'tool-call' && isVisibleWhenWorkFolded(part.toolName)))
   )
 
   return whole && !keepsSomething ? <span aria-hidden className="hidden" data-slot="aui_work-folded-message" /> : null
-}
-
-/**
- * A text part's own index; assistant-ui hands it only to group components. A
- * part rendered outside an indexed provider (a quote, a standalone text) has
- * none and is never work.
- */
-export function useTextPartFolded(messageId: string): boolean {
-  const part = useAui().part
-  const query = part.source ? (part.query as { index?: unknown } | null) : null
-  const index = typeof query?.index === 'number' ? query.index : Number.POSITIVE_INFINITY
-
-  return useWorkFolded(messageId, index)
 }
 
 /** The single line a finished turn's work folds into. */
