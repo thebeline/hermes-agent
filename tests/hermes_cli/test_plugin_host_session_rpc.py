@@ -12,7 +12,7 @@ from hermes_cli.plugins import PluginManager
 from tests.gateway.test_session_plugin_rpc import two_profile_runner
 
 PLUGIN = '''
-import os, threading
+import inspect, os, threading
 from hermes_cli.plugin_events import emit_plugin_session_event
 
 CTX = []
@@ -20,6 +20,7 @@ CTX = []
 def _state(params, *, session_id, **kw):
     ctx = CTX[0]
     return {"n": params.get("n"), "session_id": session_id, "pid": os.getpid(),
+            "can_steer": "delivery" in inspect.signature(ctx.inject_message).parameters,
             "ctx": ctx.emit_to_session(session_id, "pane.changed", {"via": "ctx"}),
             "module": emit_plugin_session_event(ctx.plugin_id, session_id, "pane.changed", {"via": "module"})}
 
@@ -87,6 +88,7 @@ def test_plugin_rpc_and_session_events_in_either_isolation_mode(tmp_path, monkey
     try:
         assert manager._plugins["hostrpc"].error is None
         state = call("pane.state", n=3)
+        assert state["can_steer"]  # intercom probes the bound method before sending a peer
         assert (state["pid"] != os.getpid()) is (isolation == "host")
         assert (state["n"], state["session_id"], state["ctx"], state["module"]) == (3, "in-secondary", True, True)
         assert [f["params"]["payload"]["via"] for f in frames[secondary]] == ["ctx", "module"]

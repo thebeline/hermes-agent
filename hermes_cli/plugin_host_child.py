@@ -27,7 +27,7 @@ import sys
 import threading
 import types
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional
 
 from hermes_cli.plugin_host_wire import (
     Channel, HostCallableReleased, Opaque, PROTOCOL_VERSION, PluginHostUnsupported, bind_serving_request,
@@ -121,7 +121,15 @@ class RemotePluginContext:
             return self._facades.setdefault(name, RemoteFacade(self._runtime, self._plugin_key, name))
         if name not in self._methods:
             raise AttributeError(f"'PluginContext' object has no attribute {name!r}")
+        if name == "inject_message":
+            return self._inject_message  # plugins inspect its bound signature for delivery support
         return functools.partial(self._runtime.ctx_call, self._plugin_key, name)
+
+    def _inject_message(self, content: str, role: str = "user", *, session_key: str | None = None,
+                        origin: Mapping[str, Any] | None = None, delivery: Literal["queue", "steer"] = "queue",
+                        peer: Mapping[str, str] | None = None) -> bool:
+        return self._runtime.ctx_call(self._plugin_key, "inject_message", content, role, session_key=session_key,
+                                      origin=origin, delivery=delivery, peer=peer)
 
     def on_unload(self, callback: Callable[[], Any]) -> None:
         if not callable(callback):

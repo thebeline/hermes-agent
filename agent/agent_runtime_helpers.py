@@ -23,6 +23,7 @@ from agent.message_sanitization import _FULL_ARGS_LOG_BOUND, coerce_tool_name
 from session_rules.turns import coalesce_tool_call_id, tool_call_id_variants, tool_result_id_variants
 from agent.cache_bounds import publish_lru
 from agent.agent_init_session import agent_interface
+from agent.peer_steer import append_peer_at_tool_tail, is_peer_frame
 from agent.prompt_builder import steer_user_row
 from agent.tool_dispatch_helpers import _trajectory_normalize_msg, make_tool_result_message
 from agent.route_verdicts import ROUTE_VERDICT_FIELDS, reset_route_verdicts, reset_route_verdicts_if_moved
@@ -775,6 +776,8 @@ def try_recover_primary_transport(
 def _merge_user_content(prev_content: Any, cur_content: Any) -> Any:
     """Merged content for two adjacent user messages (``_UNMERGEABLE`` for unknown shapes):
     string+string joins with a blank line; list sides append as separate blocks."""
+    if is_peer_frame(prev_content) or is_peer_frame(cur_content):
+        return _UNMERGEABLE
     if isinstance(prev_content, str) and isinstance(cur_content, str):
         return prev_content + ("\n\n" if prev_content and cur_content else "") + cur_content
     if isinstance(prev_content, list) and isinstance(cur_content, list):
@@ -3111,44 +3114,25 @@ def _requeue_pending_steer(agent, steer_text: str) -> None:
 
 
 def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: int) -> None:
-    """Persist any pending /steer text as a standalone user message.
+    """Deliver human steering, then advisory peer messages, after a completed tool batch.
 
-    Called at the end of a tool-call batch, before the next API call.
-
-    The steer is emitted as a NEW ``role:"user"`` message appended after the
-    last tool result (marker text included), so:
-
-    - the model still sees the self-describing out-of-band marker (same text,
-      same provenance semantics);
-    - message-role alternation stays legal — ``assistant(tool_calls) → tool →
-      user`` is the documented "user jumped in mid-run" pattern that
-      ``repair_message_sequence`` deliberately keeps;
-    - the appended dict carries no ``_DB_PERSISTED_MARKER`` yet, so the next
-      ``_flush_messages_to_session_db`` writes it to the session store — the
-      steer text finally becomes part of the durable transcript instead of
-      being smeared onto an already-persisted tool row that append-only
-      persistence never rewrites (replayed histories then diverge from the
-      live request bytes and break the provider prompt cache).
+    Tool results may already be persisted: changing one would leave replay out of sync
+    with the live request and invalidate its cached prefix. Append fresh user rows instead
+    so the next database flush records exactly what the model sees. Keep the two sources
+    separate: only the human's row carries the user-steer marker.
     """
     if num_tool_msgs <= 0 or not messages:
         return
     steer_text = agent._drain_pending_steer()
-    if not steer_text:
-        return
-    # Skip non-tool messages in the tail in case something else is appended at the boundary.
-    tail = range(len(messages) - 1, max(len(messages) - num_tool_msgs - 1, -1), -1)
-    target = next((messages[j] for j in tail if isinstance(messages[j], dict) and messages[j].get("role") == "tool"), None)
-    if target is None:
-        # No tool result in this batch (e.g. all skipped by interrupt);
-        # requeue so the fallback path delivers it as a normal next-turn
-        # user message (which persists like any other user turn).
-        _requeue_pending_steer(agent, steer_text)
-        return
-    messages.append(steer_user_row(steer_text))
-    _ra().logger.info(
-        "Delivered /steer to agent after tool batch (%d chars) as new user message: %s", len(steer_text),
-        steer_text[:120] + ("..." if len(steer_text) > 120 else ""),
-    )
+    if not any(isinstance(row, dict) and row.get("role") == "tool" for row in messages[-num_tool_msgs:]):
+        if steer_text:
+            _requeue_pending_steer(agent, steer_text)
+        return  # no result took the batch; peers remain in the turn's inbox
+    if steer_text:
+        messages.append(steer_user_row(steer_text))
+        _ra().logger.info("Delivered /steer after tool batch as a new user message (%d chars)", len(steer_text))
+    else:
+        append_peer_at_tool_tail(agent, messages)
 
 
 def _shutdown_socket(sock: Any) -> None:
