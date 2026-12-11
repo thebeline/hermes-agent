@@ -13,6 +13,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
 
 from agent.subagents import worktree as sw
@@ -34,6 +36,74 @@ def _make_repo(root: Path) -> Path:
     _git(["add", "-A"], repo)
     _git(["commit", "-q", "-m", "seed"], repo)
     return repo
+
+
+def _make_repo_with_worktreeinclude(root: Path) -> Path:
+    repo = _make_repo(root)
+    # A trailing-slash ignore pattern matches a directory but not its symlink.
+    (repo / ".gitignore").write_text(".worktrees/\nside car/\n.env.local\n", encoding="utf-8")
+    _git(["add", ".gitignore"], repo)
+    _git(["commit", "-q", "-m", "ignore sidecars"], repo)
+    (repo / "side car").mkdir()
+    (repo / "side car" / "tool.sh").write_text("echo tool\n", encoding="utf-8")
+    (repo / ".env.local").write_text("LOCAL=1\n", encoding="utf-8")
+    (repo / ".worktreeinclude").write_text("side car\n.env.local\n", encoding="utf-8")
+    return repo
+
+
+@pytest.mark.platforms("posix")
+def test_create_applies_worktreeinclude(tmp_path: Path) -> None:
+    repo = _make_repo_with_worktreeinclude(tmp_path)
+    info = sw.create_subagent_worktree(str(repo))
+    assert info is not None
+    wt = Path(info["path"])
+    assert (wt / "side car").is_symlink()
+    assert (wt / "side car" / "tool.sh").read_text(encoding="utf-8") == "echo tool\n"
+    (wt / "side car" / "report.md").write_text("shared\n", encoding="utf-8")
+    assert (repo / "side car" / "report.md").read_text(encoding="utf-8") == "shared\n"
+    included = wt / ".env.local"
+    assert not included.is_symlink()
+    assert included.read_text(encoding="utf-8") == "LOCAL=1\n"
+
+
+@pytest.mark.platforms("posix")
+def test_finalize_prunes_tree_with_only_worktreeinclude_link(tmp_path: Path) -> None:
+    repo = _make_repo_with_worktreeinclude(tmp_path)
+    info = sw.create_subagent_worktree(str(repo))
+    assert info is not None
+    wt = Path(info["path"])
+    link = wt / "side car"
+    # Exercise finalization independently of whether creation populates the link.
+    if not link.is_symlink():
+        link.symlink_to(repo / "side car", target_is_directory=True)
+    assert _git(["status", "--porcelain", "-z"], wt).stdout == "?? side car\0"
+    (link / "report.md").write_text("kept\n", encoding="utf-8")
+
+    payload = sw.finalize_subagent_worktree(info)
+
+    assert not payload["dirty"]
+    assert payload["pruned"]
+    assert "archive" not in payload
+    assert not wt.exists()
+    assert (repo / "side car" / "report.md").read_text(encoding="utf-8") == "kept\n"
+
+
+@pytest.mark.platforms("posix")
+def test_finalize_archives_real_work_next_to_worktreeinclude_link(tmp_path: Path) -> None:
+    repo = _make_repo_with_worktreeinclude(tmp_path)
+    info = sw.create_subagent_worktree(str(repo))
+    assert info is not None
+    wt = Path(info["path"])
+    link = wt / "side car"
+    if not link.is_symlink():
+        link.symlink_to(repo / "side car", target_is_directory=True)
+    (wt / "wip.txt").write_text("uncommitted\n", encoding="utf-8")
+
+    payload = sw.finalize_subagent_worktree(info)
+
+    assert payload["dirty"]
+    assert _git(["show", payload["archive"] + ":wip.txt"], repo).stdout == "uncommitted\n"
+    assert (repo / "side car" / "tool.sh").exists()
 
 
 def _break_git_index(wt: Path) -> None:
