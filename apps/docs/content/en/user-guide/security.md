@@ -33,9 +33,10 @@ The approval system supports three modes, configured via `approvals.mode` in `~/
 approvals:
   mode: smart                     # smart | manual | off
   timeout: 300                    # seconds to wait for user response (default: 300)
-  cron_mode: deny                 # deny | approve — what cron jobs do when they hit a dangerous command
-  single_query_mode: deny         # deny | approve — what single-query (-q) sessions do on a dangerous command
-  unattended_mode: deny           # deny | approve — what webhook/API sessions and turns Hermes starts itself do on a dangerous command
+  cron_mode: deny                 # deny | smart | approve — what cron jobs do when they hit a dangerous command
+  single_query_mode: deny         # deny | smart | approve — what single-query (-q) sessions do on a dangerous command
+  unattended_mode: deny           # deny | smart | approve — what webhook/API sessions and turns Hermes starts itself do on a dangerous command
+  smart_policy_strict: ""         # optional: replaces the strict standard the guardian applies in those smart modes
   mcp_reload_confirm: true        # /reload mcp asks before invalidating the MCP tool cache
   destructive_slash_confirm: true # /clear, /new, /reset, /undo prompt before discarding state
 ```
@@ -47,9 +48,10 @@ The full set of keys:
 | `mode` | `smart` | Approval policy for dangerous shell commands — see the table below. |
 | `timeout` | `300` | Seconds Hermes waits for an approval reply before timing out. |
 | `discord_prompt_timeout` | `300` | Seconds Discord's interactive buttons (approvals, clarify, update and slash-command prompts) stay clickable; minimum 30. See [Discord](./messaging/discord.md). |
-| `cron_mode` | `deny` | How [cron jobs](./features/cron.md) behave headlessly when they trigger a dangerous-command prompt. `deny` blocks the command (the agent must find another path); `approve` auto-approves everything in cron context, unless the cron run is also a `-q` session whose `single_query_mode` is `deny`: when contexts stack, any `deny` blocks. |
-| `single_query_mode` | `deny` | How one-shot [`hermes chat -q`](./cli.mdx) sessions behave when they trigger a dangerous-command prompt. A `-q` session runs a single turn and exits with no user waiting to answer prompts; `deny` blocks the command (the agent must find another path), `approve` auto-approves everything in single-query context, unless the run is also a cron job whose `cron_mode` is `deny` or, outside cron, on an unattended platform or in a turn Hermes started by itself while `unattended_mode` is `deny`: when contexts stack, any `deny` blocks. Mirrors `cron_mode`. |
-| `unattended_mode` | `deny` | How sessions on unattended programmatic platforms (webhook, msgraph_webhook, api_server) behave when they trigger a dangerous-command prompt. These surfaces have no human who can answer `/approve`, so instead of blocking for the full approval timeout, `deny` blocks the command instantly (the agent must find another path) and `approve` auto-approves everything in unattended context, unless the run is also a `-q` session whose `single_query_mode` is `deny`. A cron job follows `cron_mode`, not `unattended_mode`, even on these platforms. Exception: an api_server session whose client can answer the card (`/v1/runs` and streaming chat completions, via `POST /v1/runs/{id}/approval`) still gets the approval request. The same mode governs a turn Hermes starts by itself in a chat or local session: a [Kanban](./features/kanban.md) card's completion waking its subscriber (`notify+wake` / `wake`), a background process's notification and an async delegation's result. Those turns do not post approval cards unless a delegation result or process exit wakes a local interactive chat: while that turn runs, it and its delegates can raise a card instead of an unattended denial, even if nobody is attached. A viewer with `session:approve` can join the chat and answer within `approvals.timeout`; silence denies. `approve` still runs without a card; the attended smart guardian cannot substitute for a human. A person's steer joining such a turn makes it attended again. Mirrors `cron_mode`. |
+| `cron_mode` | `deny` | How [cron jobs](./features/cron.md) behave headlessly when they trigger a dangerous-command prompt. `deny` blocks the command and tells the agent to stop and report it; `smart` sends it to the [strict guardian](#smart-mode-for-unattended-contexts) and runs it only on APPROVE; `approve` auto-approves everything in cron context, unless the cron run is also a `-q` session whose `single_query_mode` is `deny`: when contexts stack, the strictest mode wins (deny > smart > approve). |
+| `single_query_mode` | `deny` | How one-shot [`hermes chat -q`](./cli.mdx) sessions behave when they trigger a dangerous-command prompt. A `-q` session runs a single turn and exits with no user waiting to answer prompts; `deny` blocks the command, `smart` asks the [strict guardian](#smart-mode-for-unattended-contexts), `approve` auto-approves everything in single-query context, unless the run is also a cron job whose `cron_mode` is `deny` or, outside cron, on an unattended platform or in a turn Hermes started by itself while `unattended_mode` is `deny`: when contexts stack, any `deny` blocks. Mirrors `cron_mode`. |
+| `unattended_mode` | `deny` | How sessions on unattended programmatic platforms (webhook, msgraph_webhook, api_server) behave when they trigger a dangerous-command prompt. These surfaces have no human who can answer `/approve`, so instead of blocking for the full approval timeout, `deny` blocks the command instantly, `smart` asks the [strict guardian](#smart-mode-for-unattended-contexts) and `approve` auto-approves everything in unattended context, unless the run is also a `-q` session whose `single_query_mode` is `deny`. A cron job follows `cron_mode`, not `unattended_mode`, even on these platforms. Exception: an api_server session whose client can answer the card (`/v1/runs` and streaming chat completions, via `POST /v1/runs/{id}/approval`) still gets the approval request. The same mode governs a turn Hermes starts by itself in a chat or local session: a [Kanban](./features/kanban.md) card's completion waking its subscriber (`notify+wake` / `wake`), a background process's notification and an async delegation's result. Only a delegation result or process exit resuming a person's own local interactive chat can turn an unattended refusal into a card. That turn and its in-turn delegates wait up to `approvals.timeout` even when the chat is empty: a client with `session:approve` can attach and answer. Remote-write refusals still come first. Explicit `approve` and strict APPROVE run without a card; strict DENY records the denial and offers only once or deny, while escalation or a failed review offers the ordinary card. Silence denies. A person's steer joining such a turn makes it attended again. Mirrors `cron_mode`. |
+| `smart_policy_strict` | `""` | The strict standard added to the guardian's system prompt when `cron_mode`, `single_query_mode` or `unattended_mode` is `smart`. Empty uses the built-in text. `smart_policy` still applies on top. |
 | `approvers` | `["*"]` | Who may answer a pending approval from a messaging chat. `["*"]`: any admitted member. `[]` or a list of user ids: the requester, those ids and the platform admins only — see [Who can answer an approval in a shared chat](#who-can-answer-an-approval-in-a-shared-chat-approvalsapprovers). |
 | `approvers_only` | `false` | Opt-in for independent approval of dangerous commands: the requester is not automatically trusted, only explicitly listed ids or chat-scope admins may approve. Deny remains available to admitted members. Use a finite `approvers` list (not `["*"]`). |
 | `shared_chat_always` | `true` | Set `false` to drop **Always Allow** from dangerous-command cards in a group, channel or shared thread where `approvers` is narrowed or `approvers_only` is on. A typed `/approve always` there is granted for the session only and writes nothing to `command_allowlist`. See [Who can answer an approval in a shared chat](#who-can-answer-an-approval-in-a-shared-chat-approvalsapprovers). |
@@ -70,7 +72,7 @@ Setting `approvals.mode: off` disables all safety prompts. Use only in trusted e
 
 `/approvals preapproved` makes **one chat** run only what is already authorized, without changing the profile's `approvals.mode`. Anything that would ask you is refused at once instead of waiting: a flagged shell command, an `execute_code` script, a protected or approval-required file write, a plugin-flagged action (for example a domain a plugin has not approved), and every MCP consent request (a write on a `trust: untrusted` server, connection changes, server elicitations). The agent is told the item was skipped and must not retry it another way.
 
-Things that run without a prompt keep running: ordinary reads, commands that match your allowlist, and patterns you approved earlier for this session or always. Every stricter rule (hardline blocklist, `approvals.deny`, unattended deny modes) still applies first, so the mode can only turn a prompt into a refusal.
+Things that run without a prompt keep running: ordinary reads, commands that match your allowlist, and patterns you approved earlier for this session or always. Every stricter rule (hardline blocklist, `approvals.deny`, unattended `deny` or `smart` modes) still applies first, so the mode can only turn a prompt into a refusal.
 
 `/approvals` shows how many items were skipped so far; repeating `/approvals preapproved` keeps the list. Choosing a mode turns it off, lists the skipped items (secrets in them are masked; past the latest 50 the reply says how many more were skipped), and prompts return for the next action. Choosing the mode the profile already has (for example `/approvals smart` on a Smart profile) ends it without changing `config.yaml`, so it works on a managed or read-only profile too; choosing a different mode also saves that mode as usual. Ending the chat clears it; a compression or `/branch` continuation keeps it.
 
@@ -302,7 +304,7 @@ The following patterns trigger approval prompts (defined in `approval/gate.py`):
 A turn a person asked for merges, publishes and pushes with no prompt: an attended session, or your own
 `hermes chat -q`. A turn Hermes started by itself (a cron job, a webhook/API or other unattended platform
 session, or a turn a Kanban wake, a background process or a delegation result started), when its
-`cron_mode`/`unattended_mode` is `deny`, refuses these instead:
+`cron_mode`/`unattended_mode` is `deny` or `smart`, refuses these instead (the guardian never approves them):
 
 - `gh pr merge`
 - `gh release create` / `gh release delete`, and `gh release edit` (its own rule key)
@@ -321,6 +323,30 @@ of opening an interactive session. A command that deliberately strips the stamp 
 A push to any other branch still runs, so cron jobs and woken turns keep pushing their work branches.
 To let an unattended job do one of these, add its rule key (shown in the refusal, e.g.
 `git push to main/master (default branch)`) to `command_allowlist`, or set the context's mode to `approve`.
+
+### Smart mode for unattended contexts [#smart-mode-for-unattended-contexts]
+
+`cron_mode`, `single_query_mode` and `unattended_mode` accept `smart` as a middle ground between
+`deny` and `approve`. A flagged command or `execute_code` script goes to the smart-approval guardian,
+with a strict standard added to its system prompt, and runs only when the guardian answers APPROVE.
+DENY, ESCALATE, an empty answer or a failed call all block it. The hardline floor, `approvals.deny` rules
+and commands too complex to scan still block first, `command_allowlist` entries still run, and the remote repository writes
+above stay refused. AppleScript that can discard unsaved work never goes to the guardian in an
+attended session, so in `smart` it is refused outright. Plugin approval requests and protected file
+writes are not shell commands the guardian can assess, so `smart` refuses them as `deny` does. An
+`execute_code` script the guardian approves runs from fresh imports: state earlier cells left in the
+session kernel is not in the text the guardian read, so it is dropped before the script runs.
+
+The strict standard does not tell the guardian that nobody is watching, so a command written to exploit
+that claim finds nothing to argue with. The default text approves only clearly safe operations whose
+effects stay inside the working project and prefers ESCALATE when in doubt; replace it with
+`approvals.smart_policy_strict`. `approvals.smart_policy` still applies on top. When Hermes knows the
+working directory, it adds that path and any Git project root to the system prompt only. Each strict
+verdict (or failure kind) is logged at INFO with its context and flagged pattern keys, without the
+command or script text.
+
+Every unattended refusal, in `deny` or `smart`, tells the agent the denial is a blocker: stop, report it,
+and do not reach the same result by another route such as a script written to a file.
 
 ### What a connected-app action will do
 
@@ -389,7 +415,7 @@ card naming it, as they were.
 
 ### `execute_code` Scripts [#execute-code-scripts]
 
-A script run by [`execute_code`](./features/code-execution.md) can call `subprocess`, `os` or `shutil` directly, and those calls never pass through the patterns above. Messaging, API and other gateway sessions therefore ask once for the whole script before it starts; a denied or unanswered script never runs. `cron_mode`, `single_query_mode` and `unattended_mode` decide the script at once, as they decide a command; YOLO and `mode: off` skip the prompt.
+A script run by [`execute_code`](./features/code-execution.md) can call `subprocess`, `os` or `shutil` directly, and those calls never pass through the patterns above. Messaging, API and other gateway sessions therefore ask once for the whole script before it starts; a denied or unanswered script never runs. `cron_mode`, `single_query_mode` and `unattended_mode` decide the script at once, as they decide a command (`smart` sends the whole script to the strict guardian); YOLO and `mode: off` skip the prompt.
 
 `browser_exec` gets the same whole-script prompt: its Python runs in a Browser Harness process on the Hermes host, whichever browser it drives and whatever `terminal.backend` is set to. The prompt also shows the workspace `agent_helpers.py` the harness imports before the script and the workspace `.env` it loads into its environment (as the `KEY=value` lines the harness reads, secret-looking values masked). A call that would prompt but whose workspace files cannot be shown in full (too large, not a regular file, or a `.env` that sets a variable inside a multi-line value, which the harness reads one line at a time) is refused before anyone is asked. The harness loads only the approved bytes of both files: a file rewritten or removed after the prompt stops the run (retry to be asked again). The harness daemon a call starts (a separate interpreter that inherits the harness's environment and reads `.env` again) does not start on a rewritten `.env`; one removed before it starts is simply not read again. This covers the workspace files only, not what the approved code itself reads or runs. Configured decisions that show nobody the script (`cron_mode`, `single_query_mode`, `unattended_mode`, YOLO, `mode: off`, an earlier "session"/"always" answer) decide `browser_exec` exactly as they decide `execute_code`: they read no workspace file, so an unshowable one refuses nothing, and they apply no pin. Its approvals are stored under their own key, so approving `execute_code` for a session does not approve `browser_exec`, and the reverse.
 
