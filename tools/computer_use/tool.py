@@ -391,7 +391,6 @@ def _request_approval(action: str, args: dict[str, Any]) -> Optional[str]:
         pattern_key=f"cua:{action}:{mode}", description=description,
         display_target=f"computer_use: {_summarize_action(action, args)}", approval_callback=_approval_callback,
         subject=f"computer_use `{action}` requires approval", noun="desktop actions",
-        advice="Find an alternative approach that avoids driving the desktop.",
         autoapprove_log_prefix="computer_use action in non-interactive non-gateway context",
         fail_closed_when_no_human=True,
         no_human_block_message=(f"BLOCKED: computer_use `{action}` requires approval but no interactive user or "

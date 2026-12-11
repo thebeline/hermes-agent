@@ -25,6 +25,8 @@ import uuid
 from collections.abc import Set as AbstractSet
 from typing import Any, Dict, List, Optional, Tuple
 
+from approval.smart import guardian_working_directory
+from terminal_backends.hosted_scope import hosted_scope
 from tools.context import propagate_context_to_thread
 from tools.registry import registry, tool_error
 
@@ -779,7 +781,13 @@ def execute_code(
     # the session context. A Docker sandbox with host bind mounts gets no container fast-path.
     # See #30882.
     from approval.gate import check_execute_code_guard
-    _guard = check_execute_code_guard(code, env_type, has_host_access=_docker_has_host_access(_env_config))
+    local = env_type == "local" and hosted_scope() is None
+    _child_cwd, _missing_cwd = "", ""
+    if local:
+        _mode = _get_execution_mode()
+        _child_cwd, _missing_cwd = _child_cwd_ladder(_mode, "", task_id=task_id or "")
+    with guardian_working_directory(_child_cwd):
+        _guard = check_execute_code_guard(code, env_type, has_host_access=_docker_has_host_access(_env_config))
     if not _guard.get("approved", False):
         return _error_result(_guard.get("message") or "execute_code blocked by approval guard.",
                              user_summary=_guard.get("user_summary"))
@@ -788,10 +796,12 @@ def execute_code(
     if _guard.get("user_approved"):
         from tools.context import clear_current_thread_interrupt
         clear_current_thread_interrupt()
+    # A script the unattended guardian approved runs from fresh imports: kernel state from earlier
+    # cells is outside what it reviewed.
+    reset = bool(reset) or bool(_guard.get("fresh_process"))
     from hermes_cli.observability.shared_metrics_loop import record_execution_backend
-    from terminal_backends.hosted_scope import hosted_scope
     # A hosted agent's code runs only in its sandbox, never in a kernel on this host.
-    if env_type != "local" or hosted_scope() is not None:
+    if not local:
         return record_execution_backend("code", "remote", _execute_remote(
             code, task_id, enabled_tools, reset=bool(reset), session_id=session_id, turn_id=turn_id,
             conversation_id=conversation_id))
@@ -800,8 +810,6 @@ def execute_code(
     # already ran for this cell, and the kernel path shares env builder, RPC server and redaction.
     from tools.code_kernel import execute_in_session_kernel
     _cfg = _load_config()
-    _mode = _get_execution_mode()
-    _child_cwd, _missing_cwd = _child_cwd_ladder(_mode, "", task_id=task_id or "")
     return record_execution_backend("code", "local", execute_in_session_kernel(
         code, task_id=task_id or "", mode=_mode, child_python=_resolve_child_python(_mode),
         child_cwd=_child_cwd, missing_cwd=_missing_cwd,
