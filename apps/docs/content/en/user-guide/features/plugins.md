@@ -1197,14 +1197,23 @@ ctx.inject_message(
 )
 ```
 
-**Signature:** `ctx.inject_message(content: str, role: str = "user", *, session_key: str | None = None, origin: Mapping[str, Any] | None = None) -> bool`
+**Signature:** `ctx.inject_message(content: str, role: str = "user", *, session_key: str | None = None, origin: Mapping[str, Any] | None = None, delivery: Literal["queue", "steer"] = "queue", peer: Mapping[str, str] | None = None) -> bool`
 
 Plugins run in the gateway on every local surface (classic CLI, TUI and Desktop), so an injected message never cancels work in progress:
 
 - If the target session is **idle**, the message starts a new turn.
-- If it is **mid-turn**, the message waits in that session's queue and runs as the next turn after the current one finishes; the running tool is not interrupted.
+- With the default `delivery="queue"`, if it is **mid-turn**, the message waits in that session's queue and runs as the next turn after the current one finishes; the running tool is not interrupted.
 - For non-`"user"` roles, the content is prefixed with `[role]` (e.g. `[system] ...`).
 - Returns `True` when a host accepted the message (see the per-host rules below).
+
+For advisory input from another session, pass `delivery="steer"`, an explicit target `session_key`, and
+`peer={"session_id": sender_id, "title": sender_title}`. The sender ID (also the reply target) is required;
+`role` must be `"user"` and `origin` must be omitted. These labels are supplied by the permitted plugin,
+not proof of identity or authorization. The host labels and escapes the peer text separately from human
+steering. A running target can read one peer after a tool result; a pending human steer takes that slot
+first. If the target is idle, compressing, or finishes without another tool boundary, the framed note
+is offered as queued input. No peer interrupts a tool, redirects a turn or grants approval. The existing
+profile and injection permission checks still apply; `True` acknowledges scheduling, not delivery.
 
 Without a session key (`session_key` and `origin` both omitted), when the plugin runs in the gateway (or its plugin host) — which is where plugins run for classic CLI, TUI and Desktop sessions — the gateway picks the chat:
 

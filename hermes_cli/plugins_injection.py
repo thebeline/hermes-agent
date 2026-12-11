@@ -4,20 +4,39 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from typing import Any, Optional
+from typing import Any, Literal, Optional
+
+from agent.peer_steer import PeerMessage
 
 logger = logging.getLogger("hermes_cli.plugins")
 
 
 def inject_plugin_message(
     ctx: Any, content: str, role: str, *, session_key: Optional[str],
-    origin: Optional[Mapping[str, Any]],
+    origin: Optional[Mapping[str, Any]], delivery: Literal["queue", "steer"] = "queue",
+    peer: Mapping[str, str] | None = None,
 ) -> bool:
+    note = None
+    if delivery == "steer":
+        if role != "user" or not isinstance(session_key, str) or not session_key.strip() or origin is not None:
+            return False
+        note = PeerMessage.parse(content, peer)
+        if note is None:
+            return False
+        # A FIFO fallback opens a turn: it needs the same attribution as an in-turn row.
+        content = note.row()["content"]
+    elif delivery != "queue":
+        return False
+    return _inject(ctx, content, role, session_key, origin, note)
+
+
+def _inject(ctx: Any, content: str, role: str, session_key: str | None, origin: Mapping[str, Any] | None,
+            note: PeerMessage | None) -> bool:
     manager = ctx._manager
     msg = content if role == "user" else f"[{role}] {content}"
     cli = manager._cli_ref
     # An origin names a messaging chat; the local REPL is never that chat.
-    if cli is not None and origin is None:
+    if cli is not None and origin is None and note is None:
         queue_ = cli._interrupt_queue if getattr(cli, "_agent_running", False) else cli._pending_input
         queue_.put(msg)
         return True
@@ -44,7 +63,8 @@ def inject_plugin_message(
     # hand the same text to the gateway.
     if session_key and manager.has_tui_message_injector:
         try:
-            if manager.inject_tui_message(session_key=session_key, content=msg, plugin_id=ctx.plugin_id):
+            options = {"peer": note, "plugin_home": manager.home_path} if note is not None else {}
+            if manager.inject_tui_message(session_key=session_key, content=msg, plugin_id=ctx.plugin_id, **options):
                 return True
         except Exception:
             logger.warning("inject_message: TUI scheduling failed for plugin %s", ctx.plugin_id, exc_info=True)
@@ -63,6 +83,8 @@ def inject_plugin_message(
         target = {"session_key": session_key, "plugin_home": manager.home_path}
     else:
         target = {"origin": dict(origin), "plugin_home": manager.home_path}
+    if note is not None:
+        target["peer"] = note
     try:
         return bool(manager.inject_gateway_message(**target, content=msg, plugin_id=ctx.plugin_id))
     except Exception:
