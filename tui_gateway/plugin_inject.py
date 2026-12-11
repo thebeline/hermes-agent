@@ -12,6 +12,10 @@ Bodies are rebound onto ``server.py`` globals at install time
 from __future__ import annotations
 
 import atexit
+from pathlib import Path
+
+from agent.peer_steer import PeerMessage, offer_peer as _offer_peer
+from hermes_constants import hermes_home_key as _peer_home_key
 
 from .method_ctx import bind_module
 
@@ -21,15 +25,15 @@ _TUI_INJECT_OWNER = object()
 _atexit_registered = False
 
 
-def inject_tui_session_message(*, session_key: str, content: str, plugin_id: str = "") -> bool:
+def inject_tui_session_message(*, session_key: str, content: str, plugin_id: str = "",
+                               peer: PeerMessage | None = None, plugin_home: Path | None = None) -> bool:
     """Queue *content* on the live session whose ``session_key`` matches.
 
     Returns False when this process has no such session, so the caller can fall
     through to the messaging-gateway slot. Never reroutes to a different session.
-    A busy session only queues (a notice must not cancel in-flight work). An idle
-    session drains so the queued prompt starts a turn.
+    A peer may join an active turn without interrupting it. Otherwise queue the
+    original content; an idle session drains the queue to start a turn.
     """
-    del plugin_id  # accepted so the host matches the gateway injector kwargs
     if not isinstance(session_key, str) or not session_key:
         return False
     if not isinstance(content, str) or not content.strip():
@@ -46,14 +50,23 @@ def inject_tui_session_message(*, session_key: str, content: str, plugin_id: str
     if match is None:
         return False
     sid, session = match
+    if plugin_home is not None and _peer_home_key(_session_home(session)) != _peer_home_key(plugin_home):
+        return False
     if session.get("lazy") or session.get("_closing") or session.get("_finalized"):
         return False
     if session.get("history_lock") is None:
         return False
+    steerable = peer is not None and session.get("running") and not _session_compression_in_flight(session)
     with session["history_lock"]:
         queued = session.get("queued_prompt") or {}
         keep_transport = queued.get("transport") if isinstance(queued, dict) else None
         running = bool(session.get("running"))
+        if running and steerable:
+            def fallback() -> bool:
+                return inject_tui_session_message(session_key=session_key, content=content, plugin_id=plugin_id,
+                                                  plugin_home=plugin_home)
+            if _offer_peer(session.get("agent"), peer, fallback):
+                return True
         _enqueue_prompt(session, content, keep_transport)
         session["last_active"] = time.time()
         if running:
