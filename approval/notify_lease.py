@@ -11,6 +11,9 @@ from contextvars import ContextVar
 from weakref import WeakSet
 
 from approval import gate as approval
+from approval.context import is_local_interactive_session
+from gateway.session_context import bound_session_env
+from tools.context import is_interrupted
 
 _current = ContextVar("approval_notify_lease", default=None)
 _leases = WeakSet()  # Guarded by approval._lock; does not keep completed workers alive.
@@ -76,6 +79,26 @@ def revoke_session_locked(session_key):
             lease.active = False
             lease.callback = None
             _leases.discard(lease)
+
+
+def _local_dispatch_lease(session_key: str) -> NotifyLease | None:
+    lease = current(session_key)
+    if (lease is not None and bound_session_env("HERMES_SESSION_KEY") == session_key
+            and bound_session_env("HERMES_SESSION_PLATFORM") == "local" and is_local_interactive_session()):
+        return lease
+    return None
+
+
+def is_cancelled_local(session_key: str) -> bool:
+    lease = _local_dispatch_lease(session_key)
+    return lease is not None and (not lease.active or is_interrupted())
+
+
+def is_stranded_local(session_key: str) -> bool:
+    """An active local dispatch lost its prompt channel without a stop or delivery attempt."""
+    lease = _local_dispatch_lease(session_key)
+    # Revoked leases deliberately remain "deliverable" so notify() fails closed.
+    return lease is not None and not is_interrupted() and not lease.deliverable()
 
 
 def stranded_denial(session_key, is_gateway, noun, pattern_key, description):

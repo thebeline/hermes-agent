@@ -1392,6 +1392,12 @@ def _gateway_command_prompt(command: str, description: str, pattern_key: str, pa
     return data
 
 
+_STRANDED_LOCAL_CTX = _Unattended(
+    "unattended", "unattended_mode", "the local parent turn ended without a prompt channel",
+    "for stranded local children", "late children on this profile are intentionally trusted",
+)
+
+
 def _unattended_script_decision(contexts: list[_Unattended], script: str | Callable[[], str],
                                 pattern_key: str, description: str) -> dict:
     contexts, denial = _unattended_scan(contexts)
@@ -1417,6 +1423,30 @@ def _unattended_script_decision(contexts: list[_Unattended], script: str | Calla
         if answer := _ask_result_approver(_EXECUTE_CODE_GATE.after_review(review), command, description, [pattern_key]):
             return answer
     return _denied(message, pattern_key=pattern_key, description=description, outcome="blocked", noun="code")
+
+
+def _cancelled_local_decision(noun: str) -> dict | None:
+    if not notify_lease.is_cancelled_local(get_current_session_key()):
+        return None
+    return _denied("BLOCKED: this background dispatch was stopped; do not retry.",
+                   pattern_key="cancelled_dispatch", description="background dispatch stopped",
+                   outcome="notify_failed", noun=noun)
+
+
+def _resolve_stranded_local(spec: _GateSpec, command: str, session_key: str,
+                            pattern_key: str, description: str, *, eligible: bool) -> dict | None:
+    if not eligible or not notify_lease.is_stranded_local(session_key):
+        return None
+    ctx = _STRANDED_LOCAL_CTX
+    decision = (_unattended_deny(command, ctx) if spec is _COMMAND_GATE
+                else _unattended_script_decision([ctx], command, pattern_key, description))
+    # Policy evaluation does not keep the lease alive through /stop or /new.
+    if not notify_lease.is_stranded_local(session_key):
+        return None
+    if decision is None or decision["approved"]:
+        return decision or _approved()
+    return _denied(decision["message"], pattern_key=pattern_key, description=description,
+                   outcome="notify_failed", noun=spec.noun)
 
 
 def _ask_human(spec: _GateSpec, *, command: str, description: str,
@@ -1448,7 +1478,14 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     from agent.redact import redact_approval_display
 
     manual_only = not SMART_MANUAL_ONLY_DESCRIPTIONS.isdisjoint(pattern_keys)
-    if smart and not manual_only:
+    stranded_local = (
+        is_gateway and spec in (_COMMAND_GATE, _EXECUTE_CODE_GATE)
+        and not _is_unattended_turn_approval_context()  # a wake's refusal already went through policy
+        and not manual_only and _SCAN_INCOMPLETE_DESCRIPTION not in pattern_keys
+        and not _should_fall_through_to_cli_approval(is_cli=is_cli, approval_callback=approval_callback, notify_cb=None)
+        and notify_lease.is_stranded_local(session_key)
+    )
+    if smart and not manual_only and not stranded_local:
         result, spec = _smart_gate(spec, command, description, pattern_key, pattern_keys,
                                    session_key, human_present=is_cli or is_gateway or is_ask)
         if result is not None:
@@ -1508,8 +1545,12 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
             surface=approval_context.gateway_approval_surface() if (is_gateway or is_ask) else "cli",
         )
         choice, denied = _transport_choice(attempt, pattern_key=pattern_key, description=description)
-        if denied is not None:
-            return denied
+        # A selected transport's failure (even with builtin fallback) is not an absent channel.
+        if (result := denied or _resolve_stranded_local(
+            spec, command, session_key, pattern_key, description,
+            eligible=stranded_local and not attempt.get("selected"),
+        )) is not None:
+            return result
         if choice is not None:
             if choice == "deny":
                 _record_denial(session_key)
@@ -1876,6 +1917,8 @@ def _command_guards(command: str, env_type: str, approval_callback, has_host_acc
     if (floor := _floor_verdict(command, env_type, has_host_access)) is not None:
         return floor
 
+    if (cancelled := _cancelled_local_decision("command")) is not None:
+        return cancelled
     if use_prepared:
         # health: allow PLC0415 -- moved as-is from check_all_command_guards; the batch module reaches back into approval.gate
         from agent.terminal_approval_batch import consume_prepared_guard
@@ -2011,6 +2054,8 @@ def check_execute_code_guard(code: str | Callable[[], str], env_type: str, has_h
     # Isolated backends already sandbox the child.
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):
         return _approved()
+    if gate_spec is _EXECUTE_CODE_GATE and (cancelled := _cancelled_local_decision("code")) is not None:
+        return cancelled
     approval_mode = approval_context._get_approval_mode()
     if _bypass_honoured(approval_mode):
         return _approved()
