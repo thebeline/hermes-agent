@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from contextvars import copy_context
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import create_autospec
 
 import pytest
 
@@ -23,9 +25,12 @@ from gateway.config import Platform
 from gateway.platforms.base import SendResult
 from gateway.run_turn_runner import TurnRunner
 from gateway.session import SessionSource
+from gateway.session_context import set_session_vars
+from gateway.session_policy import LocalSessionPolicy, _ACTIVE_POLICY
 from gateway.turn_context import TurnContext
 from agent.subagents import background as ad
 from approval import gate as approval
+from hermes_constants import get_hermes_home
 
 SESSION = "agent:main:telegram:dm:111"
 
@@ -93,13 +98,14 @@ def gate(monkeypatch):
         approval._gateway_queues.pop(SESSION, None)
 
 
-def _turn(platform: Platform, adapter: _Adapter, loop: asyncio.AbstractEventLoop) -> TurnRunner:
+def _turn(platform: Platform, adapter: _Adapter, loop: asyncio.AbstractEventLoop,
+          session_key: str = SESSION) -> TurnRunner:
     runner = object.__new__(gateway_run.GatewayRunner)
     runner.adapters = {platform: adapter}
     runner.config = runner.hooks = runner.session_authority = None
     runner._consume_pending_native_image_paths = lambda key: []
     source = SessionSource(platform=platform, chat_id="111", chat_type="dm", user_id="111")
-    ctx = TurnContext(source=source, session_key=SESSION, session_id="s1", user_config={},
+    ctx = TurnContext(source=source, session_key=session_key, session_id="s1", user_config={},
                       message="go", _run_still_current=lambda: True)
     ctx.bind_status_adapter(lambda: runner._delivery_adapter_for(source))
     ctx._status_chat_id, ctx._loop_for_step = "111", loop
@@ -109,16 +115,18 @@ def _turn(platform: Platform, adapter: _Adapter, loop: asyncio.AbstractEventLoop
 def _parent_dispatches_child_then_ends(turn: TurnRunner, child) -> dict:
     """The parent's run dispatches a background child and returns; the notifier is unregistered."""
     dispatched = {}
+    session_key = turn._ctx.session_key
+    assert session_key is not None
 
     def run_conversation(message, **_kw):
         dispatched.update(ad.dispatch_async_delegation(
             goal="clean up", context=None, toolsets=None, role="leaf", model=None,
-            session_key=SESSION, runner=child))
+            session_key=session_key, runner=child))
         return {"final_response": "started a helper"}
 
     turn._run_conversation_with_approval(SimpleNamespace(run_conversation=run_conversation), [], None, None, None)
     assert dispatched["status"] == "dispatched"
-    assert approval._gateway_notify_cb(SESSION) is None, "the parent turn ended: its notifier is gone"
+    assert approval._gateway_notify_cb(session_key) is None, "the parent turn ended: its notifier is gone"
     return dispatched
 
 
@@ -217,6 +225,81 @@ def test_child_without_a_chat_fails_closed_instead_of_pending(gate):
         assert not approval.has_blocking_approval(SESSION)
     finally:
         ask.set()
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+
+
+@pytest.mark.parametrize("platform, revoked, mode, verdict, approved", [
+    (Platform.LOCAL, False, "deny", None, False),
+    (Platform.LOCAL, False, "approve", None, True),
+    (Platform.LOCAL, False, "smart", "APPROVE", True),
+    (Platform.LOCAL, False, "smart", "ESCALATE", False),
+    (Platform.LOCAL, True, "approve", None, False),
+    (Platform.API_SERVER, False, "approve", None, False),
+], ids=["local-deny", "local-approve", "smart-approve", "smart-escalate", "revoked", "api"])
+def test_stranded_local_child_uses_unattended_policy(
+    gate: None, platform: Platform, revoked: bool, mode: str, verdict: str | None, approved: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent import auxiliary_client
+
+    (get_hermes_home() / "config.yaml").write_text(
+        f"approvals:\n  unattended_mode: {mode}\n  smart_policy_strict: 'Limit work to this project.'\n", encoding="utf-8")
+    if platform == Platform.LOCAL:
+        monkeypatch.setattr(approval.approval_context, "_get_approval_mode", lambda: "smart")
+    judge = create_autospec(auxiliary_client.call_llm, return_value=SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=verdict or "APPROVE"))]))
+    monkeypatch.setattr(auxiliary_client, "call_llm", judge)
+    surface = str(platform.value)
+    route = f"agent:main:{surface}:dm:111"
+    ask, done = threading.Event(), threading.Event()
+    decisions: list[dict] = []
+    loop, thread = _loop_thread()
+    adapter = _Adapter("stranded")
+
+    def child() -> dict:
+        try:
+            assert ask.wait(5)
+            decisions.append(approval.check_all_command_guards("git reset --hard", "local"))
+            # API scripts already consult the platform's unattended policy before the prompt seam.
+            if platform == Platform.LOCAL:
+                decisions.append(approval.check_execute_code_guard("print(1)", "local"))
+            return {"status": "completed"}
+        finally:
+            done.set()
+
+    def parent() -> None:
+        set_session_vars(platform=surface, session_key=route, session_id="s1")
+        if platform == Platform.LOCAL:
+            _ACTIVE_POLICY.set(LocalSessionPolicy("gui", "local", "", None, (), "{}", "{}", "{}"))
+        _parent_dispatches_child_then_ends(_turn(platform, adapter, loop, route), child)
+
+    try:
+        copy_context().run(parent)
+        if revoked:
+            approval.clear_session(route)
+        ask.set()
+        assert done.wait(5)
+        assert [d["approved"] for d in decisions] == [approved] * (2 if platform == Platform.LOCAL else 1)
+        if verdict is not None:
+            assert judge.call_count == 2
+            for call, operation in zip(judge.call_args_list, ("git reset --hard", "print(1)"), strict=True):
+                prompts = {m["role"]: m["content"] for m in call.kwargs["messages"]}
+                assert "Limit work to this project." in prompts["system"] and operation in prompts["user"]
+            assert bool(decisions[1].get("fresh_process")) is approved
+        else:
+            judge.assert_not_called()
+        for decision in decisions:
+            assert not decision.get("user_approved")
+            if not approved:
+                assert decision["outcome"] == "notify_failed"
+                assert ("approvals.unattended_mode" in decision["message"]) is (platform == Platform.LOCAL and not revoked)
+        assert not approval.has_blocking_approval(route)
+        assert adapter.calls == []
+    finally:
+        ask.set()
+        approval.clear_session(route)
+        approval.unregister_gateway_notify(route)
         loop.call_soon_threadsafe(loop.stop)
         thread.join(5)
 
