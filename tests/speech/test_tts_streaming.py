@@ -70,6 +70,16 @@ class TestSentenceChunker:
         assert (c.min_len, c.next_min_len) == (12, 12)
         c = ts.SentenceChunker.from_config({"streaming": {"min_len": 12, "next_min_len": "many"}})
         assert (c.min_len, c.next_min_len) == (12, 12)
+        # Each key falls back on its own: a bad min_len must not discard a valid next_min_len.
+        c = ts.SentenceChunker.from_config({"streaming": {"min_len": "few", "next_min_len": 150}})
+        assert (c.min_len, c.next_min_len) == (20, 150)
+
+
+    def test_an_unspoken_opener_does_not_use_up_the_short_threshold(self):
+        # A leading code block strips to nothing; the first voiced sentence still goes out alone.
+        c = ts.SentenceChunker(min_len=20, next_min_len=160)
+        out = c.feed("```python\nprint('hello world')\n```\n\nHere is the first spoken sentence. More. ")
+        assert out[-1] == "Here is the first spoken sentence. "
 
 
 # ── Interruption latch ───────────────────────────────────────────────────

@@ -25,6 +25,7 @@ from speech.synthesis.openai_compatible import (
     DEFAULT_OPENAI_MODEL, _openai_extra_body, default_openai_voice, openai_tts_instructions)
 from speech.synthesis.plugins import _plugin_pcm_streaming_provider, _plugin_voice_kwargs
 from speech.synthesis.providers import DEFAULT_XAI_SAMPLE_RATE
+from speech.synthesis.text_normalize import _strip_markdown_for_tts
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,16 @@ _THINK_BLOCK_RE = re.compile(rf"<({_THINK_NAMES})[\s>].*?</\1>", flags=re.DOTALL
 _THINK_OPEN_RE = re.compile(rf"<(?:{_THINK_NAMES})(?=[\s>]|$)", flags=re.IGNORECASE)
 
 
+def _positive_int(value: Any) -> Optional[int]:
+    """A config threshold floored at 1 (0 would emit every boundary); None when unset or invalid."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return max(1, int(value))
+    except (TypeError, ValueError):
+        return None
+
+
 class SentenceChunker:
     """Incremental sentence cutter for LLM token deltas, shared by the speaker pipeline and the
     speak-stream WebSocket so every surface cuts speech identically. Strips ``<think>`` blocks (even
@@ -98,15 +109,11 @@ class SentenceChunker:
         rest in larger blocks, which also gives it more context for prosody. Unset = ``min_len``."""
         try:
             streaming = tts_config.get("streaming") or {}
-            min_len = max(1, int(streaming.get("min_len", 20)))
-        except (AttributeError, TypeError, ValueError):  # non-mapping / non-numeric → default
+            get = streaming.get
+        except AttributeError:  # non-mapping → defaults
             return cls()
-        try:
-            nxt = streaming.get("next_min_len")
-            next_min_len = None if nxt is None else max(1, int(nxt))
-        except (TypeError, ValueError):
-            next_min_len = None
-        return cls(min_len=min_len, next_min_len=next_min_len)
+        return cls(min_len=_positive_int(get("min_len")) or 20,
+                   next_min_len=_positive_int(get("next_min_len")))
 
     def feed(self, delta: str) -> list[str]:
         """Absorb *delta*; return every complete sentence now ready to speak."""
@@ -121,7 +128,9 @@ class SentenceChunker:
                 start = m.end()
                 continue
             out.append(head)
-            self._emitted = True
+            # Only a chunk that will be voiced opens the segment: a leading code block
+            # strips to nothing and must not push the first audible sentence to next_min_len.
+            self._emitted = self._emitted or bool(_strip_markdown_for_tts(head).strip())
             self.buf = self.buf[m.end():]
             start = 0
         return out
