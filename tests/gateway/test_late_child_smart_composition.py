@@ -15,19 +15,20 @@ from gateway.session_context import clear_session_vars, set_session_vars
 from gateway.session_contract import Submission
 from gateway.session_policy import policy_for_source, policy_scope
 from gateway.turn_context import TurnContext
+from tests.waiting import async_wait_until
 
 pytest_plugins = ['tests.gateway.test_local_background_child_approval']
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('verdict', ['APPROVE', 'ESCALATE'])
-async def test_detached_dispatch_uses_strict_review(local_viewer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                                   verdict: str) -> None:
+async def test_dispatch_with_a_card_channel_never_uses_stranded_policy(
+    local_viewer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     runner, authority, viewer, ref, subscription = local_viewer
     live = authority.sessions[ref.session_id]
     (tmp_path / 'config.yaml').write_text('approvals:\n  mode: manual\n  unattended_mode: smart\n  timeout: 3\n')
     judge = create_autospec(auxiliary_client.call_llm, return_value=SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content=verdict), finish_reason='stop')]))
+        choices=[SimpleNamespace(message=SimpleNamespace(content='APPROVE'), finish_reason='stop')]))
     monkeypatch.setattr(auxiliary_client, 'call_llm', judge)
     ask, done = threading.Event(), threading.Event()
     decisions = []
@@ -70,14 +71,15 @@ async def test_detached_dispatch_uses_strict_review(local_viewer, tmp_path: Path
         assert authority.persistence.admissions.get(admission_id=receipt.admission_id).outcome == 'completed'
         await authority.detach(viewer, subscription)
         ask.set()
+        (pending,) = await async_wait_until(lambda: live.controls.snapshot(ref.session_id, None) or decisions,
+                                            what='dispatch card or stranded decision')
+        assert 'prompt_id' in pending and not done.is_set(), pending
+        (card,) = (await authority.attach(viewer, ref, history=False)).prompts
+        assert card['prompt_id'] == pending['prompt_id'] and card['lifetime'] == 'dispatch'
+        await authority.respond(viewer, ref, card['execution_generation'], card['prompt_id'], {'choice': 'once'})
         assert await asyncio.to_thread(done.wait, 10)
-        (decision,) = decisions
-        judge.assert_called_once()
-        messages = {m['role']: m['content'] for m in judge.call_args.kwargs['messages']}
-        assert 'Apply a strict standard.' in messages['system'] and script in messages['user']
-        assert decision['approved'] is (verdict == 'APPROVE')
-        assert bool(decision.get('fresh_process')) is (verdict == 'APPROVE')
-        assert not decision.get('user_approved') and not gate.has_blocking_approval(live.route)
+        assert decisions[0].get('user_approved') and not gate.has_blocking_approval(live.route)
+        judge.assert_not_called()
     finally:
         ask.set()
         gate.clear_session(live.route)

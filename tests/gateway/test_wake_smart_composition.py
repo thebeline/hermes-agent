@@ -23,7 +23,7 @@ async def test_strict_then_human(tmp_path, monkeypatch, answer):
         return [gate.check_all_command_guards(command, 'local'), gate.check_execute_code_guard(script, 'local'),
                 gate.check_all_command_guards(command + ' && git push origin main', 'local')]
 
-    decisions, cards = await local_result_turn(tmp_path, monkeypatch, 'completion', 'approver', guarded,
+    decisions, cards = await local_result_turn(tmp_path, monkeypatch, 'completion', 'none', guarded,
                                                mode='smart', unattended='smart')
     assert [d['approved'] for d in decisions] == [True, True, False]
     assert cards == ([] if answer == 'APPROVE' else [command, f"execute_code <<'PY'\n{script}\nPY"])
@@ -53,15 +53,22 @@ async def test_owner_override_scope_tracks_this_review(tmp_path, monkeypatch, ve
                 # Read while the request is pending: a subsequent human approval resets the breaker.
                 shown.append((set(frame['params']['payload']['choices']), gate._denial_tally.get(route, 0)))
 
+        command = 'python3 -c "print(1)"'
+        # A prior session answer must not satisfy this request's strict DENY.
+        if verdicts[0] == 'DENY':
+            for key, _ in gate._command_findings(command):
+                gate.approve_session(route, key)
+        else:
+            gate.approve_session(route, 'execute_code')
         stream.observers.add(observe)
         try:
-            return [gate.check_all_command_guards('python3 -c "print(1)"', 'local'),
+            return [gate.check_all_command_guards(command, 'local'),
                     gate.check_execute_code_guard('print(2)', 'local'),
                     gate.request_tool_approval('fixture', 'requires a human')]
         finally:
             stream.observers.discard(observe)
 
-    decisions, _ = await local_result_turn(tmp_path, monkeypatch, 'completion', 'approver', guarded,
+    decisions, _ = await local_result_turn(tmp_path, monkeypatch, 'completion', 'none', guarded,
                                            mode='smart', unattended='smart')
     assert all(d['approved'] for d in decisions) and len(decisions) == 3
     full = ({'once', 'deny', 'session', 'always'}, 0)
