@@ -91,12 +91,13 @@ class SentenceChunker:
     speak-stream WebSocket so every surface cuts speech identically. Strips ``<think>`` blocks (even
     split across deltas) and merges fragments shorter than *min_len* into the following sentence."""
 
-    def __init__(self, min_len: int = 20, next_min_len: int | None = None):
+    def __init__(self, min_len: int = 20, next_min_len: int | list[int] | None = None):
         self.min_len = min_len
-        # Chunks after the first one of a segment; None keeps the single-threshold behaviour.
         self.next_min_len = min_len if next_min_len is None else next_min_len
+        next_sizes = self.next_min_len if isinstance(self.next_min_len, list) else [self.next_min_len]
+        self._schedule: list[int] = [min_len, *next_sizes]
         self.buf = ""
-        self._emitted = False  # a chunk of the current segment has been cut
+        self._count: int = 0  # voiced chunks in this segment
 
     @classmethod
     def from_config(cls, tts_config: dict) -> SentenceChunker:
@@ -104,16 +105,20 @@ class SentenceChunker:
         characters is a whole clause, so voice setups lower it to speak the first sentence
         alone instead of buffering it behind the second. Floor 1: 0 would emit every boundary.
 
-        ``tts.streaming.next_min_len`` (optional) is the threshold for every chunk after the
-        first: a provider with a fixed cost per request speaks a short opener at once and the
-        rest in larger blocks, which also gives it more context for prosody. Unset = ``min_len``."""
+        ``tts.streaming.next_min_len`` is a threshold or a list of thresholds for chunks after
+        the opener. The last threshold repeats; unset or invalid values fall back to ``min_len``."""
         try:
             streaming = tts_config.get("streaming") or {}
             get = streaming.get
         except AttributeError:  # non-mapping → defaults
             return cls()
-        return cls(min_len=_positive_int(get("min_len")) or 20,
-                   next_min_len=_positive_int(get("next_min_len")))
+        nxt = get("next_min_len")
+        if isinstance(nxt, list):
+            sizes = [size for value in nxt if (size := _positive_int(value)) is not None]
+            nxt = sizes if sizes and len(sizes) == len(nxt) else None
+        else:
+            nxt = _positive_int(nxt)
+        return cls(min_len=_positive_int(get("min_len")) or 20, next_min_len=nxt)
 
     def feed(self, delta: str) -> list[str]:
         """Absorb *delta*; return every complete sentence now ready to speak."""
@@ -124,13 +129,13 @@ class SentenceChunker:
         start = 0  # skip boundaries that would leave the head too short
         while m := SENTENCE_BOUNDARY_RE.search(self.buf, start):
             head = self.buf[: m.end()]
-            if len(head.strip()) < (self.next_min_len if self._emitted else self.min_len):
+            threshold = self._schedule[min(self._count, len(self._schedule) - 1)]
+            if len(head.strip()) < threshold:
                 start = m.end()
                 continue
             out.append(head)
-            # Only a chunk that will be voiced opens the segment: a leading code block
-            # strips to nothing and must not push the first audible sentence to next_min_len.
-            self._emitted = self._emitted or bool(_strip_markdown_for_tts(head).strip())
+            # Chunks stripped to nothing must not advance the spoken schedule.
+            self._count += bool(_strip_markdown_for_tts(head).strip())
             self.buf = self.buf[m.end():]
             start = 0
         return out
@@ -138,7 +143,7 @@ class SentenceChunker:
     def flush(self) -> list[str]:
         """Drain the tail (end-of-text or long-idle flush)."""
         tail, self.buf = _THINK_BLOCK_RE.sub("", self.buf), ""
-        self._emitted = False  # the next segment opens with a short chunk again
+        self._count = 0  # the next segment opens with a short chunk again
         if m := _THINK_OPEN_RE.search(tail):
             tail = tail[: m.start()]  # unterminated reasoning block: never speak it
         tail = tail.strip()

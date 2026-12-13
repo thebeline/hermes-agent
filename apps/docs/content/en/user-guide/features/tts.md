@@ -67,7 +67,7 @@ tts:
     # consent_attestation: "I have the speaker's consent"  # Required by some OpenAI-compatible servers for cloned voices
   streaming:
     min_len: 20                 # Streaming TTS: shortest first sentence (chars) spoken on its own; CJK setups use ~6
-    # next_min_len: 160       # optional: threshold for every chunk after the first (short opener, larger blocks after)
+    # next_min_len: [60, 160] # optional: one threshold or a list starting at chunk 2; the last value repeats
   minimax:
     region: "global"           # "global" or "cn"; see selection rules below
     model: "speech-02-hd"     # speech-02-hd (default), speech-02-turbo
