@@ -130,6 +130,9 @@ class SentenceChunker:
         while m := SENTENCE_BOUNDARY_RE.search(self.buf, start):
             head = self.buf[: m.end()]
             threshold = self._schedule[min(self._count, len(self._schedule) - 1)]
+            # A punctuation boundary consumes just the first newline of a blank line.
+            if self._count and "\n\n" in self.buf[m.start(): m.end() + 1]:
+                threshold = min(threshold, self.min_len)
             if len(head.strip()) < threshold:
                 start = m.end()
                 continue
