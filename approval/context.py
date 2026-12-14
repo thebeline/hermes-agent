@@ -138,7 +138,7 @@ local_result_owner: contextvars.ContextVar[tuple[tuple[Any, str, int], str] | No
     'local_result_owner', default=None)
 
 
-def is_executing_result_owner(route: str) -> bool:
+def is_current_result_owner(route: str, dispatch_notify=None) -> bool:
     owner = local_result_owner.get()
     if owner is None or owner[1] != route:
         return False
@@ -149,7 +149,11 @@ def is_executing_result_owner(route: str) -> bool:
     if live is None:
         return False
     with live.event_stream.lock:
-        return live.route == route and authority.executing.get(sid) == generation
+        if live.route != route:
+            return False
+        if dispatch_notify is not None:
+            return dispatch_notify.result_owner == (owner, live)
+        return authority.executing.get(sid) == generation
 
 
 def is_api_turn_without_approver() -> bool:

@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import pytest_asyncio
@@ -51,13 +52,33 @@ async def local_viewer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         runner.session_store.close_all_db_handles()
 
 
+def _install_conversation(runner, live, ref, monkeypatch, run_conversation) -> None:
+    loop = asyncio.get_running_loop()
+
+    async def run_turn(event: MessageEvent) -> str:
+        ctx = TurnContext(source=live.source, session_id=ref.session_id, session_key=live.route,
+                          message=event.text, user_config={}, _run_still_current=lambda: True,
+                          _loop_for_step=loop, _status_chat_id=live.source.chat_id)
+        ctx.bind_status_adapter(lambda: runner._delivery_adapter_for(live.source))
+        tokens = set_session_vars(platform="local", session_key=live.route,
+                                  session_id=ref.session_id, turn_event=event)
+        try:
+            turn = TurnRunner(runner, ctx)
+            result = await asyncio.to_thread(turn._run_conversation_with_approval,
+                                             SimpleNamespace(run_conversation=run_conversation), [], None, None, None)
+            return result["final_response"]
+        finally:
+            clear_session_vars(tokens)
+
+    monkeypatch.setattr(runner, "_handle_message", run_turn)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("timing", ["detached-mid-turn", "detached-late"])
 async def test_local_viewer_can_answer_child_after_parent_settles(local_viewer, monkeypatch, timing: str) -> None:
     runner, authority, viewer, ref, subscription = local_viewer
     live = authority.sessions[ref.session_id]
     ask_during_parent = timing.endswith("mid-turn")
-    loop = asyncio.get_running_loop()
     ask, finish_parent = threading.Event(), threading.Event()
     decisions: list[dict[str, Any]] = []
     finish_child = threading.Event()
@@ -77,25 +98,10 @@ async def test_local_viewer_can_answer_child_after_parent_settles(local_viewer, 
             assert finish_parent.wait(15), "test did not release the parent"
         return {"final_response": "Dispatched"}
 
-    async def run_turn(event: MessageEvent) -> str:
-        ctx = TurnContext(source=live.source, session_id=ref.session_id, session_key=live.route,
-                          message=event.text, user_config={}, _run_still_current=lambda: True,
-                          _loop_for_step=loop, _status_chat_id=live.source.chat_id)
-        ctx.bind_status_adapter(lambda: runner._delivery_adapter_for(live.source))
-        tokens = set_session_vars(platform="local", session_key=live.route,
-                                  session_id=ref.session_id, turn_event=event)
-        try:
-            turn = TurnRunner(runner, ctx)
-            result = await asyncio.to_thread(turn._run_conversation_with_approval,
-                                             SimpleNamespace(run_conversation=run_conversation), [], None, None, None)
-            return result["final_response"]
-        finally:
-            clear_session_vars(tokens)
-
     def prompt_or_child_result():
         return live.controls.snapshot(ref.session_id, authority.executing.get(ref.session_id)) or decisions
 
-    monkeypatch.setattr(runner, "_handle_message", run_turn)
+    _install_conversation(runner, live, ref, monkeypatch, run_conversation)
     background._reset_for_tests()
     try:
         await authority.submit(viewer, Submission("parent", ref, {"text": "Dispatch a helper"}, "queue"))
@@ -165,6 +171,56 @@ async def test_local_viewer_can_answer_child_after_parent_settles(local_viewer, 
         background.interrupt_for_session(session_key=live.route)
         await async_wait_until(lambda: not background.has_live_for_session(session_key=live.route))
         background._reset_for_tests()
+
+
+@pytest.mark.parametrize('kind', ['async_delegation', 'watch_match'])
+@pytest.mark.asyncio
+async def test_wake_child_approval_after_parent_settles(local_viewer, tmp_path, monkeypatch, kind: str) -> None:
+    runner, authority, viewer, ref, subscription = local_viewer
+    live = authority.sessions[ref.session_id]
+    (tmp_path / 'config.yaml').write_text('approvals:\n  unattended_mode: smart\n  timeout: 30\n')
+    guardian = Mock(return_value=SimpleNamespace(choices=[SimpleNamespace(
+        finish_reason='stop', message=SimpleNamespace(content='DENY'))]))
+    monkeypatch.setattr('agent.auxiliary_client.call_llm', guardian)
+    ask = threading.Event()
+    decisions = []
+    command = 'python3 -c "print(1)"'
+
+    def child() -> dict:
+        assert ask.wait(15)
+        decisions.append(gate.check_all_command_guards(command, 'local'))
+        return {'status': 'completed'}
+
+    def dispatch(_message: str, **_kwargs: Any) -> dict:
+        handle = background.dispatch_async_delegation(goal='child', context=None, toolsets=[], role='leaf',
+                                                      model=None, session_key=live.route, runner=child)
+        assert handle['status'] == 'dispatched'
+        return {'final_response': 'Dispatched'}
+
+    _install_conversation(runner, live, ref, monkeypatch, dispatch)
+    try:
+        entry = runner.session_store.lookup_by_session_key(live.route)
+        event = dict(type=kind, session_key=live.route, parent_session_id=entry.session_id,
+                     delegation_id='deleg_job', session_id='proc_job', event_id='match')
+        assert await runner._inject_watch_notification('notice', event, raise_not_accepted=True)
+        await asyncio.wait_for(live.task, 10)
+        await authority.detach(viewer, subscription, orphaned=True)
+        ask.set()
+        (result,) = await async_wait_until(lambda: decisions or live.controls.snapshot(ref.session_id, None))
+        guardian.assert_called_once()
+        if kind == 'watch_match':
+            assert result['approved'] is False and not live.controls.snapshot(ref.session_id, None)
+        else:
+            assert result.get('lifetime') == 'dispatch', result
+            (card,) = (await authority.attach(viewer, ref, history=False)).prompts
+            assert card['command'] == command and set(card['choices']) == {'once', 'deny'}
+            await authority.respond(viewer, ref, card['execution_generation'], card['prompt_id'], {'choice': 'once'})
+            (decision,) = await async_wait_until(lambda: decisions)
+            assert decision['user_approved']
+    finally:
+        ask.set()
+        gate.resolve_gateway_approval(live.route, 'deny', resolve_all=True)
+        await async_wait_until(lambda: not background.has_live_for_session(session_key=live.route))
 
 
 @pytest.mark.asyncio

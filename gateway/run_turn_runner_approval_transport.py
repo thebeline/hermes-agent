@@ -7,6 +7,7 @@ a native card on messaging, or a canonical control on the original local session
 """
 from typing import Any
 
+from approval.context import local_result_owner
 from approval.notify_lease import current
 from gateway.session_authorities import require_serving
 from gateway.session_finite import is_finite_turn
@@ -65,9 +66,13 @@ def approval_transport(turn):
     platform = getattr(getattr(ctx.source, "platform", None), "value", "")
     if platform == 'local' and turn._approval_owner is not None:
         authority, session_id, _ = turn._approval_owner
-        live = viewer_turn.get()
-        if live is not None and authority.sessions.get(session_id) is live and not is_finite_turn():
-            notify.background_notify = _local_transport(turn._approval_owner, live, ctx.session_key)
+        live = authority.sessions.get(session_id)
+        woken = local_result_owner.get() == notify.approval_owner
+        if live is not None and not is_finite_turn() and (viewer_turn.get() is live or woken):
+            transport = _local_transport(turn._approval_owner, live, ctx.session_key)
+            # Lets a result turn's child ask through it after the turn settles; never a typed turn's.
+            transport.result_owner = (notify.approval_owner, live) if woken else None
+            notify.background_notify = transport
     elif str(platform or "") not in NON_MESSAGING_SESSION_SURFACES and not local_viewer_turn(turn):
         notify.background_notify = background_notify
     return notify
