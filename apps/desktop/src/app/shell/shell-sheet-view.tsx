@@ -2,6 +2,7 @@ import { useStore } from '@nanostores/react'
 import { useEffect } from 'react'
 import { useLocation } from 'react-router'
 
+import { useCloseOnBack } from '@/app/hooks/use-close-on-back'
 import { ESCAPE_PRIORITY, isTopEscapeLayer, pushEscapeLayer } from '@/lib/escape-layers'
 
 import { $openSheet, $shellSheet, closeOpenSheet, type OpenSheet } from './shell-sheet'
@@ -80,6 +81,8 @@ export function ShellSheetController() {
   const sheet = useStore($openSheet)
   const shellSheet = useStore($shellSheet)
   const route = `${pathname}${search}`
+
+  useCloseOnBack(sheet === 'nav' || sheet === 'page', closeOpenSheet)
 
   // Any navigation is a pick (mounting with nothing open is a no-op).
   useEffect(() => closeOpenSheet(), [route])
