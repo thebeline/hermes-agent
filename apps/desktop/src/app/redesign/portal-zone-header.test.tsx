@@ -14,6 +14,7 @@ import { $hiddenTreePanes, $layoutTree, $narrowViewport, $newSessionTabAction } 
 import { registry } from '@/contrib/registry'
 import type { HermesConnection } from '@/global'
 import { en } from '@/i18n/en'
+import { createClientSessionState } from '@/lib/chat-runtime'
 import { $simpleChatChipHosts } from '@/lib/simple-chat-chip-host'
 import { setInterfaceMode } from '@/store/interface-mode'
 import {
@@ -27,10 +28,12 @@ import {
 import { OVERVIEW_PANE_ID } from '@/store/overview-pane'
 import { $previewTabs, closeRightRail, newBrowserTab } from '@/store/preview'
 import { PREVIEW_TILE_PREFIX } from '@/store/preview-explicit'
-import { $connection } from '@/store/session'
+import { $connection, $sessions } from '@/store/session'
+import { $sessionStates } from '@/store/session-states'
 import { $shellChoice } from '@/store/shell-variant'
 import { $tabStripDefault, setTabStripDefault } from '@/store/tabstrip-prefs'
 import { stubMenuDomApis, stubResizeObserver } from '@/test/jsdom'
+import { makeSessionInfo } from '@/test/session-info'
 
 import { $widthClass } from './breakpoints'
 import { PageStickyBar } from './page-header'
@@ -428,6 +431,50 @@ it('Engineer mode at compact: leading left Menu button replaces trailing sidebar
     expect(bar.querySelector('[data-slot="portal-chat-bar-tools"] [data-slot="portal-chats-toggle"]')).not.toBeNull()
   } finally {
     window.removeEventListener(PANE_TOGGLE_REVEAL_EVENT, onReveal)
+    dispose()
+  }
+})
+
+it.each([
+  ['portal-compact-nav-toggle', 'advanced', 'compact', false],
+  ['portal-workspace-page-nav-toggle', 'advanced', 'compact', true],
+  ['portal-simple-chats-toggle', 'simple', 'compact', false],
+  ['portal-simple-chats-toggle', 'simple', 'wide', false]
+] as const)('%s at %s/%s reports status only on the compact menu', (slot, mode, width, page) => {
+  const dispose = panes()
+  $shellChoice.set(true)
+  $widthClass.set(width)
+  $narrowViewport.set(width === 'compact')
+  $workspaceIsPage.set(page)
+  setInterfaceMode(mode)
+  const sessions = $sessions.get()
+  const previous = $sessionStates.get()
+
+  try {
+    const { container } = renderZone()
+    const menu = container.querySelector(`[data-slot="${slot}"]`)!
+    const label = menu.getAttribute('aria-label')
+    const dot = () => menu.querySelector('[data-slot="portal-compact-nav-status"]')
+    const check = (state: string, hint: string) => {
+      expect(dot()?.getAttribute('data-state') ?? null).toBe(width === 'compact' ? state : null)
+      expect(menu.getAttribute('aria-label')).toBe(width === 'compact' ? `${label} · ${hint}` : label)
+    }
+
+    expect(dot()).toBeNull()
+    act(() => $sessionStates.set({ busy: { ...createClientSessionState('busy'), busy: true } }))
+    check('working', en.sidebar.row.statusWorking)
+    // Replies waiting to be read outrank work that is still running.
+    act(() => $sessions.set([makeSessionInfo({ id: 'one', unread: true })]))
+    check('unread', en.titlebar.unreadSessions(1))
+    act(() => $sessions.set([...$sessions.get(), makeSessionInfo({ id: 'two', unread: true })]))
+    check('unread', en.titlebar.unreadSessions(2))
+    act(() => $sessionStates.set({ waiting: { ...createClientSessionState('waiting'), needsInput: true } }))
+    check('needs-input', en.sidebar.row.needsInput)
+  } finally {
+    act(() => {
+      $sessionStates.set(previous)
+      $sessions.set(sessions)
+    })
     dispose()
   }
 })

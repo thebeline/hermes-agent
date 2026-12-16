@@ -41,6 +41,7 @@ import { canUseHud, toggleHud } from '@/store/hud'
 import { $showsAdvancedChrome } from '@/store/interface-mode'
 import { $sidebarOpen, CHAT_SIDEBAR_PANE_ID, toggleSidebarOpen } from '@/store/layout'
 import { OVERVIEW_PANE_ID } from '@/store/overview-pane'
+import { $windowSessionStatus } from '@/store/session-dot-state'
 import { usePortalShell } from '@/store/shell-variant'
 import { $tabStripDefault } from '@/store/tabstrip-prefs'
 
@@ -397,6 +398,35 @@ export function PortalConversationHeader({ paneId }: { paneId: string }) {
   )
 }
 
+function useCompactNavStatus(label: string, compact = true) {
+  const { t } = useI18n()
+  const { state, unread } = useStore($windowSessionStatus)
+
+  if (!compact || !state) {
+    return { ariaLabel: label, dot: null }
+  }
+
+  const statuses: Record<typeof state, [string, string]> = {
+    'needs-input': ['bg-(--portal-sidebar-amber)', t.sidebar.row.needsInput],
+    working: ['bg-(--portal-text-brand)', t.sidebar.row.statusWorking],
+    unread: ['bg-(--portal-text-primary)', t.titlebar.unreadSessions(unread)]
+  }
+  const [color, hint] = statuses[state]
+
+  return {
+    ariaLabel: `${label} · ${hint}`,
+    dot: (
+      <span
+        aria-hidden="true"
+        className={`size-1.5 rounded-full ${color}`}
+        data-slot="portal-compact-nav-status"
+        data-state={state}
+        key={state}
+      />
+    )
+  }
+}
+
 /** Leading left menu trigger for Engineer mode at compact (<640px) widths, replacing the trailing
  *  sidebar button so mobile chat headers follow [Menu] · [Title/tabs] · [Tools] (HADESK-367). */
 function PortalCompactNavToggle({ paneId }: { paneId: string }) {
@@ -404,19 +434,19 @@ function PortalCompactNavToggle({ paneId }: { paneId: string }) {
   const { t } = useI18n()
   const { left } = useSidebarEdges()
   const page = useStore($workspaceIsPage)
+  const label = left.open ? t.simplifiedAgents.hideChats : t.simplifiedAgents.showChats
+  const { ariaLabel, dot } = useCompactNavStatus(label)
 
   if (isOverlayView(appViewForPath(pathname)) || (paneId === 'workspace' && page)) {
     return null
   }
-
-  const label = left.open ? t.simplifiedAgents.hideChats : t.simplifiedAgents.showChats
 
   return (
     <div className="portal-chat-bar-leading" data-slot="portal-chat-bar-leading">
       <Tip label={label} placement="toolbar">
         <Button
           aria-expanded={Boolean(left.open)}
-          aria-label={label}
+          aria-label={ariaLabel}
           className="portal-chrome-button"
           data-slot="portal-compact-nav-toggle"
           onClick={() => left.toggle()}
@@ -426,6 +456,7 @@ function PortalCompactNavToggle({ paneId }: { paneId: string }) {
           variant="ghost"
         >
           <TitlebarIcon name="menu" />
+          {dot}
         </Button>
       </Tip>
     </div>
@@ -438,13 +469,14 @@ function PortalCompactPageNavToggle() {
   const { t } = useI18n()
   const navOpen = useStore($openSheet) === 'nav'
   const label = navOpen ? t.titlebar.hideSidebar : t.titlebar.showSidebar
+  const { ariaLabel, dot } = useCompactNavStatus(label)
 
   return (
     <div className="portal-chat-bar-leading" data-slot="portal-chat-bar-leading">
       <Tip label={label} placement="toolbar">
         <Button
           aria-expanded={navOpen}
-          aria-label={label}
+          aria-label={ariaLabel}
           className="portal-chrome-button"
           data-slot="portal-workspace-page-nav-toggle"
           onClick={() => toggleShellSheet('nav')}
@@ -454,6 +486,7 @@ function PortalCompactPageNavToggle() {
           variant="ghost"
         >
           <TitlebarIcon name="menu" />
+          {dot}
         </Button>
       </Tip>
     </div>
@@ -474,6 +507,7 @@ export function PortalChatsToggle({ variant = 'chrome' }: { variant?: 'chrome' |
   const { left } = useSidebarEdges()
   const open = narrow ? overlayPanes.has(CHAT_SIDEBAR_PANE_ID) : sidebarOpen
   const label = open ? t.simplifiedAgents.hideChats : t.simplifiedAgents.showChats
+  const { ariaLabel, dot } = useCompactNavStatus(label, variant === 'simple' && compact)
 
   if (variant === 'chrome' && compact) {
     return null
@@ -496,7 +530,7 @@ export function PortalChatsToggle({ variant = 'chrome' }: { variant?: 'chrome' |
       <Tip label={label} placement="toolbar">
         <button
           aria-expanded={open}
-          aria-label={label}
+          aria-label={ariaLabel}
           className="portal-simple-panel-toggle portal-simple-panel-toggle-left [-webkit-app-region:no-drag]"
           data-active={open || undefined}
           data-slot="portal-simple-chats-toggle"
@@ -505,6 +539,7 @@ export function PortalChatsToggle({ variant = 'chrome' }: { variant?: 'chrome' |
           type="button"
         >
           {icon}
+          {dot}
         </button>
       </Tip>
     )

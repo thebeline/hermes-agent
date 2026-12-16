@@ -3,9 +3,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import type { SessionInfo } from '@/types/hermes'
 
+import { $queuedPromptsBySession } from './composer-queue'
+import { $backgroundStatusBySession } from './composer-status'
 import {
   $cronSessions,
   $messagingSessions,
+  $selectedStoredSessionId,
   $sessions,
   $unreadFinishedSessionIds,
   markAllSessionsRead,
@@ -17,6 +20,7 @@ import {
   $delegatingSessionIds,
   $sessionDotStateById,
   $unreadSessionCount,
+  $windowSessionStatus,
   dominantLiveDotState,
   hasLiveTurn,
   showsRunningArc,
@@ -91,6 +95,7 @@ describe('$delegatingSessionIds', () => {
     expect($delegatingSessionIds.get()).toContain('stored-1')
     expect($sessionDotStateById.get()['stored-1']).toBe('delegating')
     expect(hasLiveTurn('delegating')).toBe(true)
+    expect($windowSessionStatus.get().state).toBe('working')
   })
 
   it('yields delegating to working when the parent turn resumes', () => {
@@ -117,6 +122,31 @@ describe('$delegatingSessionIds', () => {
 
 const storedRow = (id: string, extra: Partial<SessionInfo> = {}): SessionInfo =>
   ({ id, message_count: 1, source: 'cli', started_at: 0, title: id, ...extra }) as SessionInfo
+
+it('resolves window status from other prompts, then listed unread chats, then running work', () => {
+  const focused = $selectedStoredSessionId.get()
+  const status = () => $windowSessionStatus.get().state
+
+  try {
+    setSessions([storedRow('tip', { _lineage_root_id: 'root' })])
+    $backgroundStatusBySession.set({ shell: [{ id: 'job', state: 'running', title: 'Shell', type: 'background' }] })
+    expect(status()).toBe('working')
+    setSessions([storedRow('done', { unread: true }), storedRow('tip', { _lineage_root_id: 'root' })])
+    expect(status()).toBe('unread')
+    $queuedPromptsBySession.set({ root: [{ attachments: [], id: 'q', queuedAt: 0, serverStatus: 'unknown', text: 'q' }] })
+    expect(status()).toBe('needs-input')
+    $selectedStoredSessionId.set('tip')
+    expect(status()).toBe('unread')
+    publishSessionState('rt', { ...createClientSessionState('another'), needsInput: true })
+    expect(status()).toBe('needs-input')
+  } finally {
+    clearAllSessionStates()
+    $selectedStoredSessionId.set(focused)
+    $queuedPromptsBySession.set({})
+    $backgroundStatusBySession.set({})
+    $sessions.set([])
+  }
+})
 
 describe('persisted unread (backend watermark)', () => {
   beforeEach(() => {
