@@ -230,6 +230,44 @@
   font-size: var(--portal-chrome-glyph);
 }
 
+:root[data-shell='portal'] button:has(> [data-slot='portal-compact-nav-status']) {
+  position: relative;
+}
+
+:root[data-shell='portal'] [data-slot='portal-compact-nav-status'] {
+  position: absolute;
+  /* Anchor to the menu ink within the centered titlebar icon, not to the edge of the touch target. */
+  inset-block-start: calc(50% - var(--portal-chrome-glyph) / 4 - 0.28125rem);
+  inset-inline-start: calc(50% + var(--portal-chrome-glyph) / 3 - 0.1875rem);
+}
+
+/* Motion carries urgency: working breathes, needs-input blinks, unread holds still. */
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-shell='portal'] [data-slot='portal-compact-nav-status'][data-state='working'] {
+    animation: portal-compact-nav-breathe var(--portal-motion-breath-talking) ease-in-out infinite;
+  }
+
+  :root[data-shell='portal'] [data-slot='portal-compact-nav-status'][data-state='needs-input'] {
+    animation: portal-compact-nav-blink var(--portal-motion-blink) step-end infinite;
+  }
+}
+
+:root[data-renderer-animations-paused] [data-slot='portal-compact-nav-status'] {
+  animation: none !important;
+}
+
+@keyframes portal-compact-nav-breathe {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes portal-compact-nav-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   /* Hover paints at once; only the return eases (DESIGN.md › Motion). */
   :root[data-shell='portal'] .portal-chrome-button:not(:hover) {
