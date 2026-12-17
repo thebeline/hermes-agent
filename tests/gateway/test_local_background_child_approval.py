@@ -173,14 +173,19 @@ async def test_local_viewer_can_answer_child_after_parent_settles(local_viewer, 
         background._reset_for_tests()
 
 
-@pytest.mark.parametrize('kind', ['async_delegation', 'watch_match'])
+@pytest.mark.parametrize('kind,notice,verdict', [
+    ('async_delegation', {}, 'DENY'),
+    ('watch_match', {}, 'DENY'),
+    ('async_delegation', {'task_failure_notice': True, 'status': 'running',
+                          'results': [{'task_index': 1, 'status': 'error'}]}, 'ESCALATE'),
+], ids=['async_delegation', 'watch_match', 'interim-task-failure'])
 @pytest.mark.asyncio
-async def test_wake_child_approval_after_parent_settles(local_viewer, tmp_path, monkeypatch, kind: str) -> None:
+async def test_wake_child_approval_after_parent_settles(local_viewer, tmp_path, monkeypatch, kind, notice, verdict) -> None:
     runner, authority, viewer, ref, subscription = local_viewer
     live = authority.sessions[ref.session_id]
     (tmp_path / 'config.yaml').write_text('approvals:\n  unattended_mode: smart\n  timeout: 30\n')
     guardian = Mock(return_value=SimpleNamespace(choices=[SimpleNamespace(
-        finish_reason='stop', message=SimpleNamespace(content='DENY'))]))
+        finish_reason='stop', message=SimpleNamespace(content=verdict))]))
     monkeypatch.setattr('agent.auxiliary_client.call_llm', guardian)
     ask = threading.Event()
     decisions = []
@@ -201,7 +206,7 @@ async def test_wake_child_approval_after_parent_settles(local_viewer, tmp_path, 
     try:
         entry = runner.session_store.lookup_by_session_key(live.route)
         event = dict(type=kind, session_key=live.route, parent_session_id=entry.session_id,
-                     delegation_id='deleg_job', session_id='proc_job', event_id='match')
+                     delegation_id='deleg_job', session_id='proc_job', event_id='match', **notice)
         assert await runner._inject_watch_notification('notice', event, raise_not_accepted=True)
         await asyncio.wait_for(live.task, 10)
         await authority.detach(viewer, subscription, orphaned=True)
@@ -213,7 +218,9 @@ async def test_wake_child_approval_after_parent_settles(local_viewer, tmp_path, 
         else:
             assert result.get('lifetime') == 'dispatch', result
             (card,) = (await authority.attach(viewer, ref, history=False)).prompts
-            assert card['command'] == command and set(card['choices']) == {'once', 'deny'}
+            assert card['command'] == command and card['prompt_id'] == result['prompt_id']
+            if verdict == 'DENY':
+                assert set(card['choices']) == {'once', 'deny'}
             await authority.respond(viewer, ref, card['execution_generation'], card['prompt_id'], {'choice': 'once'})
             (decision,) = await async_wait_until(lambda: decisions)
             assert decision['user_approved']
