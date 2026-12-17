@@ -101,7 +101,7 @@ async def test_only_the_viewers_own_turn_skips_the_whole_script_gate(tmp_path, m
                      "typed, then detached": (False, ["execute_code"])}
 
 
-async def _local_result_turn(tmp_path, monkeypatch, kind, operation, *, unattended='deny'):
+async def _local_result_turn(tmp_path, monkeypatch, kind, operation, *, unattended='deny', viewed_notice=None):
     from approval import gate
     from gateway.config import GatewayConfig
     from gateway.run import GatewayRunner
@@ -160,6 +160,9 @@ async def _local_result_turn(tmp_path, monkeypatch, kind, operation, *, unattend
         assert entry is not None
         event = dict(type=kind, session_id='proc', started_at=1.0, delegation_id='deleg_job',
                      session_key=live.route, parent_session_id=entry.session_id)
+        if viewed_notice is not None:
+            await authority.attach(owner, ref, history=False)
+            event.update(viewed_notice)
         assert await runner._inject_watch_notification('done', event, raise_not_accepted=True)
         await asyncio.wait_for(live.task, timeout=15)
         return decisions, [await asyncio.wrap_future(f) for f in answers]
@@ -207,6 +210,23 @@ async def test_result_turn_honours_the_owners_session_answer(tmp_path, monkeypat
     else:
         assert [d['approved'] for d in decisions] == [True, True]
         assert len(cards) == 1 and 'print(2)' in cards[0]['command']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('notice', [
+    {'task_failure_notice': True, 'status': 'running', 'results': [{'task_index': 1, 'status': 'error'}]},
+    {'role': 'cron_run', 'status': 'completed'},
+], ids=['interim-task-failure', 'manual-cron-result'])
+async def test_viewed_delegation_notice_asks_owner(tmp_path, monkeypatch, notice):
+    from approval import gate
+    command = 'python3 -c "print(1)"'
+
+    def ask(authority, sid, route):
+        return [gate.check_all_command_guards(command, 'local')]
+
+    (decision,), cards = await _local_result_turn(tmp_path, monkeypatch, 'async_delegation', ask, viewed_notice=notice)
+    assert [card['command'] for card in cards] == [command]
+    assert decision['approved']
 
 
 @pytest.mark.asyncio

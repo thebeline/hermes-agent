@@ -418,11 +418,12 @@ async def _execute_claimed(authority, ref, row):
     else:
         event._goal_reply = ()
     descriptor = payload.get('local_automation_v1', {})
+    origin = event.turn_origin()
     # Process exits share their turn origin with watch and heartbeat ticks.
-    resumes_local_chat = (descriptor.get('resumes_parent') is True
-                          and is_local_interactive_session(local_policy) and not live.detached
-                          and event.turn_origin() in ('delegation_result', 'process_notification'))
-    owner_token = local_result_owner.set(((authority, ref.session_id, row['generation']), route) if resumes_local_chat else None)
+    local_result = (is_local_interactive_session(local_policy) and not live.detached
+                    and (origin == 'delegation_result' or
+                         (origin == 'process_notification' and descriptor.get('resumes_parent') is True)))
+    owner_token = local_result_owner.set(((authority, ref.session_id, row['generation']), route) if local_result else None)
     api_token = api_execution.set(None)
     captured = {}
     result_token = execution_result.set(captured)
