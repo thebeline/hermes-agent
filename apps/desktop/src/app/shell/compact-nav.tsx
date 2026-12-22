@@ -4,6 +4,7 @@ import type { ReactNode } from 'react'
 import { $widthClass } from '@/app/redesign/breakpoints'
 import { TitlebarIcon } from '@/app/shell/titlebar-icon'
 import { useI18n } from '@/i18n'
+import { $windowSessionStatus } from '@/store/session-dot-state'
 
 import { $openSheet, toggleShellSheet } from './shell-sheet'
 
@@ -24,13 +25,20 @@ export interface CompactNavButtonProps {
 export function CompactNavButton({ label, onToggle, open }: CompactNavButtonProps = {}) {
   const { t } = useI18n()
   const navOpen = useStore($openSheet) === 'nav'
+  const { state, unread } = useStore($windowSessionStatus)
   const expanded = open ?? navOpen
-  const ariaLabel = label ?? (expanded ? t.titlebar.hideSidebar : t.titlebar.showSidebar)
+  const baseLabel = label ?? (expanded ? t.titlebar.hideSidebar : t.titlebar.showSidebar)
+  const statuses = {
+    'needs-input': ['bg-(--portal-sidebar-amber)', t.sidebar.row.needsInput],
+    working: ['bg-(--portal-text-brand)', t.sidebar.row.statusWorking],
+    unread: ['bg-(--portal-text-primary)', t.titlebar.unreadSessions(unread)]
+  } as const
+  const status = state ? statuses[state] : null
 
   return (
     <button
       aria-expanded={expanded}
-      aria-label={ariaLabel}
+      aria-label={status ? `${baseLabel} · ${status[1]}` : baseLabel}
       className="portal-compact-nav-button [-webkit-app-region:no-drag]"
       data-slot="compact-nav-toggle"
       onClick={onToggle ?? (() => toggleShellSheet('nav'))}
@@ -38,6 +46,15 @@ export function CompactNavButton({ label, onToggle, open }: CompactNavButtonProp
       type="button"
     >
       <TitlebarIcon name="menu" size="1em" />
+      {status && (
+        <span
+          aria-hidden="true"
+          className={`size-1.5 rounded-full ${status[0]}`}
+          data-slot="portal-compact-nav-status"
+          data-state={state}
+          key={state}
+        />
+      )}
     </button>
   )
 }

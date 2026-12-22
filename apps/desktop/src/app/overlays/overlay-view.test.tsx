@@ -3,8 +3,10 @@ import { afterEach, expect, it, vi } from 'vitest'
 
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
 import type { HermesConnection } from '@/global'
-import { $connection } from '@/store/session'
+import { en } from '@/i18n/en'
+import { $connection, $sessions } from '@/store/session'
 import { $shellChoice } from '@/store/shell-variant'
+import { makeSessionInfo } from '@/test/session-info'
 
 import { $widthClass } from '../redesign/breakpoints'
 import { $openSheet, $shellSheet } from '../shell/shell-sheet'
@@ -213,6 +215,16 @@ it('opens a compact page with one navigation row before its content, Back kept s
   expect($openSheet.get()).toBe('nav')
   expect(toggles[0].getAttribute('aria-expanded')).toBe('true')
   expect(close).not.toHaveBeenCalled()
+
+  const sessions = $sessions.get()
+  try {
+    act(() => $sessions.set([makeSessionInfo({ id: 'unread', unread: true })]))
+    const dot = toggles[0].querySelector('[data-slot="portal-compact-nav-status"]')
+    expect(dot?.getAttribute('data-state')).toBe('unread')
+    expect(toggles[0].getAttribute('aria-label')).toBe(`${en.titlebar.hideSidebar} · ${en.titlebar.unreadSessions(1)}`)
+  } finally {
+    act(() => $sessions.set(sessions))
+  }
 })
 
 it('draws no compact navigation row at medium and wide widths', () => {

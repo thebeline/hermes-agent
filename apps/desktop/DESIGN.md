@@ -1230,6 +1230,7 @@ blocks'; an override under a media query (a width class, a coarse pointer) is no
 | `--portal-motion-placeholder-delay` | `260ms` | ″ |  |
 | `--portal-motion-breath` | `5.5s` | ″ |  |
 | `--portal-motion-breath-talking` | `2.6s` | ″ |  |
+| `--portal-motion-blink` | `1s` | ″ | The compact menu's needs-input dot: on half the period, off half (1Hz, under WCAG's 3Hz flash limit); reduced motion and the renderer's pause-animations setting stop it (WCAG 2.2.2). |
 | `--portal-motion-morph` | `9s` | ″ | The avatar's organic border-radius morph (rest / while it talks) and the artwork's drift. |
 | `--portal-motion-morph-talking` | `6s` | ″ |  |
 | `--portal-motion-drift` | `14s` | ″ |  |

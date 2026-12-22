@@ -31,6 +31,7 @@ import { $backgroundRunningSessionIds, $backgroundStatusBySession } from './comp
 import { $pausedQueueSessionIds } from './owner-queue-reconcile'
 import { $cronSessions, $messagingSessions, $sessions, $unreadFinishedSessionIds, lineageAliases } from './session'
 import { $sessionsWaitingOnCard, sessionNeedsInput } from './session-card-wait'
+import { $focusedStoredSessionId } from './session-focus'
 import { isSessionOwnerRoute } from './session-request-router'
 import { $runtimeSessionOwnersVersion, runtimeSessionOwner } from './session-runtime-owners'
 import {
@@ -340,4 +341,20 @@ export function unreadSessionCount(
 export const $unreadSessionCount = computed(
   [$sessionDotStateById, $sessions, $messagingSessions],
   (byId, sessions, messaging) => unreadSessionCount(byId, sessions, messaging)
+)
+
+/** Window chrome ranks by what the user owes: a prompt, then replies to read, then
+ *  work in progress. A prompt in the focused chat already has the user's attention,
+ *  including under its other ids. */
+export const $windowSessionStatus = computed(
+  [$sessionDotStateById, $focusedStoredSessionId, $sessions, $unreadSessionCount],
+  (byId, focused, sessions, unread) => {
+    const onScreen = focused ? lineageAliases(focused, sessions) : []
+    const dots = Object.entries(byId)
+    const needsInput = dots.some(([id, dot]) => dot === 'needs-input' && !onScreen.includes(id))
+    const working = dots.some(([, dot]) => showsRunningArc(dot))
+    const state = needsInput ? 'needs-input' : unread ? 'unread' : working ? 'working' : null
+
+    return { state, unread } as const
+  }
 )
