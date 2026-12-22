@@ -25,7 +25,7 @@ import type { PersistedTurn } from '@hermes/shared'
 
 import { isRowId, isTurnUserBubble, receiptUserRowIds } from '@/app/session/hooks/use-message-stream/receipt-user-rows'
 import { transcriptRowIds } from '@/app/session/hooks/use-session-actions/pending-turn-identity'
-import { type ChatMessage, isLocalSystemNotice } from '@/lib/chat-messages'
+import { type ChatMessage, isLocalSystemNotice, normalizeWs } from '@/lib/chat-messages'
 
 /** Index of the turn's prompt in the window, by the receipt's own identity. */
 function receiptPromptIndex(window: ChatMessage[], receipt: PersistedTurn, before: number): number {
@@ -221,6 +221,62 @@ export function dropReceiptTurnsThePageHolds(window: ChatMessage[], page: ChatMe
   })
 
   return { window: dropped.size ? window.filter((_, index) => !dropped.has(index)) : window, noticeAnchors }
+}
+
+/** An incomplete receipt cannot supersede the whole cached turn. Place its
+ * unbound tail before the next prompt even if that prompt's receipt removes
+ * the window copy. Retire only exact text parts that the old interval holds. */
+export function placeIncompleteReceiptTails(window: ChatMessage[], page: ChatMessage[]) {
+  const pageById = new Map(page.map((row, index) => [row.rowId, index]))
+  const placements = new Map<string, { before: number; message: ChatMessage | null }>()
+  const unboundAssistant = (row: ChatMessage | undefined): row is ChatMessage =>
+    row?.role === 'assistant' &&
+    !row.pending &&
+    !row.error &&
+    !row.interrupted &&
+    !row.hidden &&
+    !transcriptRowIds(row).length
+
+  window.forEach((tail, index) => {
+    const next = window[index + 1]
+    const receipt = tail.persistedTurn
+    if (!unboundAssistant(tail) || receipt?.complete !== false || next?.role !== 'user' || next.rowId === undefined) {
+      return
+    }
+    const own = receiptUserRowIds(receipt)[0]
+    const start = own === undefined ? undefined : pageById.get(own)
+    const end = pageById.get(next.rowId)
+    if (start === undefined || end === undefined || start >= end || page[end].role !== 'user') {
+      return
+    }
+    const range = page.slice(start + 1, end)
+    if (range.some(row => row.role === 'user' || row.asyncResult || row.asyncResultKind)) {
+      return
+    }
+    const covered = range.flatMap(row =>
+      row.role === 'assistant' ? row.parts.flatMap(part => (part.type === 'text' ? [normalizeWs(part.text)] : [])) : []
+    )
+    let first = index
+    while (unboundAssistant(window[first - 1]) && window[first - 1].interim && !window[first - 1].persistedTurn) {
+      first -= 1
+    }
+    for (const row of window.slice(first, index + 1)) {
+      const parts = row.parts.filter(part => {
+        const text = part.type === 'text' ? normalizeWs(part.text) : ''
+        const match = text ? covered.indexOf(text) : -1
+        if (match < 0) {
+          return true
+        }
+        covered.splice(match, 1)
+        return false
+      })
+      placements.set(row.id, {
+        before: next.rowId,
+        message: parts.length ? (parts.length === row.parts.length ? row : { ...row, parts }) : null
+      })
+    }
+  })
+  return placements
 }
 
 const toolCallIds = (messages: ChatMessage[]): Set<string> =>

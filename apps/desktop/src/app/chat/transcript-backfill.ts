@@ -20,6 +20,7 @@ import {
   dropPageFoldsCutByTheBoundary,
   dropPageRowsOfStoppedTurns,
   dropReceiptTurnsThePageHolds,
+  placeIncompleteReceiptTails,
   swapPageRowsCutByTheBoundaryForLiveCopy
 } from '@/app/chat/transcript-receipt-turns'
 import { transcriptRowIds } from '@/app/session/hooks/use-session-actions/pending-turn-identity'
@@ -528,18 +529,23 @@ function mergeOverlappingTail(previous: ChatMessage[], refreshedTail: ChatMessag
   }
 
   const byRowId = new Map<number, StoredRowSlot>()
-  // Local notices of a dropped turn, keyed by the page row they precede.
+  // Capture the boundary before the next turn's receipt removes its prompt.
+  const incomplete = placeIncompleteReceiptTails(previous, refreshedTail)
   const anchored = new Map<number, ChatMessage[]>()
 
   const anchorNotice = (message: ChatMessage): boolean => {
-    const anchor = receiptDrop.noticeAnchors.get(message.id)
+    const placement = incomplete.get(message.id)
+    if (placement && !placement.message) {
+      return true
+    }
+    const anchor = placement?.before ?? receiptDrop.noticeAnchors.get(message.id)
     const slot = anchor === undefined ? undefined : refreshedBySource.get(anchor)?.rowId
 
     if (slot === undefined) {
       return false
     }
 
-    anchored.set(slot, [...(anchored.get(slot) ?? []), message])
+    anchored.set(slot, [...(anchored.get(slot) ?? []), placement?.message ?? message])
 
     return true
   }
