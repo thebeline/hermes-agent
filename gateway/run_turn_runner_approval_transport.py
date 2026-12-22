@@ -61,6 +61,7 @@ def approval_transport(turn):
         presenter._render_approval_sync(data, background=True)
 
     notify: Any = notify_turn
+    notify.approval_owner = (turn._approval_owner, ctx.session_key)
     platform = getattr(getattr(ctx.source, "platform", None), "value", "")
     if platform == 'local' and turn._approval_owner is not None:
         authority, session_id, _ = turn._approval_owner

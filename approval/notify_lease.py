@@ -29,7 +29,7 @@ class NotifyLease:
         """Prefer the lease transport: the turn's notifier can settle mid-send."""
         if not self.active:
             return None
-        return self.callback or approval._gateway_notify_cbs.get(self.session_key)
+        return self.callback or approval._registered_notify_locked(self.session_key)
 
     def deliverable(self):
         """False only while the lease is live but nothing could show its prompt."""
@@ -61,7 +61,7 @@ class NotifyLease:
 def acquire(session_key):
     with approval._lock:
         # Only a transport built to outlive its turn is kept; a turn-scoped callback is not.
-        lease = NotifyLease(session_key, getattr(approval._gateway_notify_cbs.get(session_key), "background_notify", None))
+        lease = NotifyLease(session_key, getattr(approval._registered_notify_locked(session_key), "background_notify", None))
         _leases.add(lease)
         return lease
 
