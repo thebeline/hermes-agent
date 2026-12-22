@@ -2133,8 +2133,11 @@ body.guest-pointer-lock :is(webview, iframe) {
   container-type: size;
 
   [data-slot='aui_thread-viewport'] {
-    --composer-overlap: max(0px, var(--composer-measured-height) + 100% - 100cqh);
-    scroll-padding-block-end: calc(var(--composer-overlap) + min(0.5rem, var(--composer-overlap)));
+    /* Inline on purpose: a custom property would inherit into every row and restyle them per draft wrap. */
+    scroll-padding-block-end: calc(
+      max(0px, var(--composer-measured-height) + 100% - 100cqh) +
+        clamp(0px, var(--composer-measured-height) + 100% - 100cqh, 0.5rem)
+    );
   }
 }
 
