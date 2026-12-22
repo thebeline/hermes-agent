@@ -210,6 +210,7 @@ export function PortalPlaceholder({ animated, leaving, phrase }: PortalPlacehold
 }
 
 interface PortalCyclingPlaceholderProps extends CyclingPlaceholderOptions {
+  override?: string
   /** The editor's hint is on screen. Hidden keeps the rotator mounted, so a
    *  returning hint continues where it left off instead of restarting. */
   visible: boolean
@@ -221,11 +222,13 @@ interface PortalCyclingPlaceholderProps extends CyclingPlaceholderOptions {
  */
 export const PortalCyclingPlaceholder = memo(function PortalCyclingPlaceholder({
   agent,
+  override,
   scopeKey,
   stopped,
   visible
 }: PortalCyclingPlaceholderProps) {
-  const placeholder = useCyclingPlaceholder({ agent, scopeKey, stopped })
+  const placeholder = useCyclingPlaceholder({ agent, scopeKey, stopped: Boolean(override) || stopped })
+  const display = override ? { animated: false, leaving: null, phrase: override } : placeholder
 
-  return visible ? <PortalPlaceholder {...placeholder} /> : null
+  return visible ? <PortalPlaceholder {...display} /> : null
 })

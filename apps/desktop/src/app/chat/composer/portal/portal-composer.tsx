@@ -257,6 +257,7 @@ export function PortalComposer(props: PortalComposerProps) {
         {input}
         <PortalCyclingPlaceholder
           agent={agent}
+          override={props.approvalStatusPlaceholder}
           scopeKey={scopeKey}
           stopped={placeholderStopped({
             attachments: attachments.length,
