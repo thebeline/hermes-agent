@@ -181,6 +181,8 @@ test('the native approval jump reveals tappable controls above each composer', a
 
         expect(geometry.buttonBottom).toBeLessThanOrEqual(geometry.dockTop)
         expect(geometry.clickable).toBe(true)
+        // The pill floats where the card's buttons land, so it has to leave.
+        await expect(pane.getByRole('button', { name: 'Approval needed' })).toHaveCount(0)
         await pane.getByRole('button', { name: 'Run', exact: true }).click({ timeout: 2000 })
         await expect(pane.getByRole('button', { name: 'Run', exact: true })).toHaveAttribute('data-clicked', 'true')
         expect(await pane.locator('[data-slot="aui_thread-viewport"]').evaluate(element => element.scrollHeight)).toBe(

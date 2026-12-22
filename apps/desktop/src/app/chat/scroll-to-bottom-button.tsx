@@ -1,6 +1,6 @@
 import { useStore } from '@nanostores/react'
 import { useReducedMotion } from 'motion/react'
-import { useMemo, useRef } from 'react'
+import { type RefObject, useEffect, useMemo, useRef, useState } from 'react'
 
 import { useTranscriptWindow } from '@/components/assistant-ui/thread/transcript-window'
 import { Codicon } from '@/components/ui/codicon'
@@ -41,6 +41,68 @@ function findSessionApprovalStack(sessionId: string | null): HTMLElement | null 
 }
 
 /**
+ * Whether a scrolled-away reader still needs the pill. Once the session's
+ * approval card sits clear of the composer the jump would move nothing, and the
+ * pill would cover the card's buttons.
+ */
+function usePillVisible(
+  pillRef: RefObject<HTMLElement | null>,
+  scrolledAway: boolean,
+  approvalSessionId: string | null | undefined
+): boolean {
+  const [revealed, setRevealed] = useState(false)
+  const sessionId = scrolledAway ? approvalSessionId : null
+
+  useEffect(() => {
+    const surface = pillRef.current?.closest('[data-chat-surface]')
+    const viewport = surface?.querySelector<HTMLElement>('[data-slot="aui_thread-viewport"]')
+
+    if (!sessionId || !surface || !viewport) {
+      return
+    }
+
+    const measure = () => {
+      const stack = findSessionApprovalStack(sessionId)
+
+      if (!stack) {
+        setRevealed(false)
+
+        return
+      }
+
+      const bounds = viewport.getBoundingClientRect()
+      const dock = surface.querySelector('[data-slot="composer-dock"]')
+      const floor = Math.min(bounds.bottom, dock?.getBoundingClientRect().top ?? bounds.bottom)
+      const controls = stack.querySelector('[data-approval-run]') ?? stack
+
+      setRevealed(
+        stack.getBoundingClientRect().bottom <= floor && controls.getBoundingClientRect().top >= bounds.top
+      )
+    }
+
+    const resize = new ResizeObserver(measure)
+    const dock = surface.querySelector('[data-slot="composer-dock"]')
+
+    for (const element of [viewport, viewport.firstElementChild, dock]) {
+      if (element) {
+        resize.observe(element)
+      }
+    }
+
+    measure()
+    viewport.addEventListener('scroll', measure, { passive: true })
+
+    return () => {
+      viewport.removeEventListener('scroll', measure)
+      resize.disconnect()
+      setRevealed(false)
+    }
+  }, [pillRef, sessionId])
+
+  return scrolledAway && !revealed
+}
+
+/**
  * Floating "jump to bottom" control. Sits centered just above the composer,
  * clearing the out-of-flow status stack via the same measured-height CSS vars
  * the thread's bottom clearance uses (`--composer-measured-height`, which
@@ -52,7 +114,8 @@ function findSessionApprovalStack(sessionId: string | null): HTMLElement | null 
  * While an approval is pending, relabel this control and, instead of jumping
  * to the transcript's true bottom (which can overshoot a mid-transcript
  * approval once newer content lands below it), scroll directly to the
- * session's own approval stack.
+ * session's own approval stack. Once that stack is clear of the composer the
+ * control hides, whatever the distance to the bottom.
  *
  * Enter/exit motion lives in styles.css under `.thread-jump-button` — a
  * directional scale (contract in from 1.1, contract out to 0.9) keyed off
@@ -73,13 +136,14 @@ export function ScrollToBottomButton({ sessionId }: { sessionId: string | null }
     scrollSessionId ? (map[scrollSessionId] ?? 0) : 0
   )
 
-  const visible = isHistorical || scrollVisible
   const reducedMotion = useReducedMotion()
   const request = useStore(useMemo(() => sessionApprovalRequest(sessionId), [sessionId]))
   // Scrolled away while an approval is pending → the inline Run/Reject bar is
   // below the fold. Relabel so the user knows the session needs them, not just
   // that there's more to read.
   const visibleApproval = Boolean(request)
+  const pillRef = useRef<HTMLButtonElement>(null)
+  const visible = usePillVisible(pillRef, isHistorical || scrollVisible, request?.sessionId)
   const hasShownRef = useRef(false)
   // The exit animation belongs to the session that showed the pill. A switch
   // into a session parked at the bottom must mount `idle`, not replay `out`
@@ -131,6 +195,7 @@ export function ScrollToBottomButton({ sessionId }: { sessionId: string | null }
 
         requestScrollToBottom(scrollSessionId)
       }}
+      ref={pillRef}
       style={{
         bottom: 'calc(var(--composer-measured-height) + 1rem)'
       }}
