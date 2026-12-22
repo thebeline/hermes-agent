@@ -9,13 +9,14 @@ import contextvars
 import logging
 import os
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from agent.i18n import t
 from agent.turn_lineage import launched_by_hermes_turn
 from gateway.session_context import bound_turn_origin
 from gateway.session_finite import finite_turn_required, hermes_launched_turn
-from hermes_cli.config import cfg_get, get_config_path
+from hermes_cli.config import get_config_path
 from hermes_cli.config_backend import get_config_backend
 from hermes_cli.config_read_errors import FailedConfigRead
 from utils import env_var_enabled, is_truthy_value
@@ -485,31 +486,86 @@ def approval_timeout_notice_kwargs() -> dict:
     return {"waited": format_approval_window(seconds), "suggested": seconds * 3}
 
 
-def _binary_approval_mode(key: str) -> str:
-    """Read ``approvals.<key>`` as 'approve' or 'deny' (default deny)."""
-    try:
-        from hermes_cli.config import load_config_readonly
-        mode = str(cfg_get(load_config_readonly(), "approvals", key, default="deny")).lower().strip()
-        return "approve" if mode in {"approve", "off", "allow", "yes"} else "deny"
-    except Exception:
-        return "deny"
+def _unattended_approval_mode(key: str) -> str:
+    """Read ``approvals.<key>`` as 'approve', 'smart' or 'deny' (default deny; unknown values deny).
+
+    ``smart`` sends a flagged command or execute_code script to the guardian LLM under the strict
+    policy and runs it only on APPROVE; anything else blocks."""
+    mode = str(_get_approval_config().get(key, "deny")).lower().strip()
+    if mode in {"approve", "off", "allow", "yes"}:
+        return "approve"
+    return "smart" if mode == "smart" else "deny"
 
 
 def _get_cron_approval_mode() -> str:
-    """Read the cron approval mode from config. Returns 'deny' or 'approve'."""
-    return _binary_approval_mode("cron_mode")
+    """Read the cron approval mode from config: 'deny', 'smart' or 'approve'."""
+    return _unattended_approval_mode("cron_mode")
 
 
 def _get_single_query_approval_mode() -> str:
-    """Read the single-query (-q) approval mode from config. Returns 'deny' or 'approve'."""
-    return _binary_approval_mode("single_query_mode")
+    """Read the single-query (-q) approval mode from config: 'deny', 'smart' or 'approve'."""
+    return _unattended_approval_mode("single_query_mode")
 
 
 def _get_unattended_approval_mode() -> str:
-    """Approval mode for webhook / msgraph_webhook / api_server sessions; default
-    deny — an unattended session never silently runs a flagged action unless the
+    """Approval mode for unattended platforms and turns Hermes starts itself: 'deny' (default),
+    'smart' or 'approve'. An unattended session never silently runs a flagged action unless the
     operator explicitly trusts it."""
-    return _binary_approval_mode("unattended_mode")
+    return _unattended_approval_mode("unattended_mode")
+
+
+@dataclass(frozen=True)
+class _Unattended:
+    """One non-interactive context and the text every gate uses to explain it."""
+    name: str       # "single_query" | "cron" | "unattended"
+    cfg_key: str    # approvals.<cfg_key>: approve|smart|deny
+    clause: str     # "why nobody can approve" (lower-case sentence fragment)
+    scope: str      # "in cron jobs" — completes "To allow ... {scope}"
+    trust: str      # execute_code: "approve only if {trust}"
+    # A person typed this turn's request and only cannot answer a prompt (-q). Hermes itself started
+    # every other context's turn (cron, an unattended platform, a wake), so only those refuse a remote
+    # repository write the person never asked for.
+    person_asked: bool = False
+
+    def mode(self) -> str:
+        # Looked up at call time so tests patching the getters keep working.
+        return globals()[f"_get_{self.name}_approval_mode"]()
+
+    def block_message(self, subject: str, *, noun: str, advice: str = "",
+                      allow: str = "smart (guardian review) or approve") -> str:
+        return (f"BLOCKED: {subject} but {self.clause}. {advice or _UNATTENDED_BLOCKER} To allow {noun} "
+                f"{self.scope}, set approvals.{self.cfg_key}: {allow} in config.yaml.")
+
+    def exec_tail(self, *, allow: str = "smart or approve") -> str:
+        return (f"{self.clause[0].upper()}{self.clause[1:]}. {_UNATTENDED_BLOCKER} Set "
+                f"approvals.{self.cfg_key}: {allow} only if {self.trust}.")
+
+
+# Every unattended refusal ends here: a denial is a blocker to report, not a puzzle to solve by another
+# route. Telling the agent to "find an alternative" taught it to wrap a refused command in a script file,
+# which the pattern scan and the guardian never see.
+_UNATTENDED_BLOCKER = (
+    "This denial is a blocker. Stop and report it to the user. Do not retry this command, and do not reach "
+    "the same result by another route (a different tool, a script written to a file, or a rewritten command)."
+)
+
+
+_SINGLE_QUERY_CTX = _Unattended(
+    "single_query", "single_query_mode",
+    "single-query mode (-q) runs without a user present to approve it",
+    "in single-query mode", "this single-query run is intentionally trusted", person_asked=True,
+)
+# A person asked only when no Hermes turn launched the request: a `chat -q` a Kanban wake,
+# background process or delegate ran, or a Kanban worker, is that turn's request, not theirs.
+_HERMES_LAUNCHED_SINGLE_QUERY_CTX = _Unattended(
+    "single_query", "single_query_mode",
+    "this single-query run (-q) was started by a Hermes turn, not by a user present to approve it",
+    "in single-query mode", "this single-query run is intentionally trusted",
+)
+_CRON_CTX = _Unattended(
+    "cron", "cron_mode", "cron jobs run without a user present to approve it",
+    "in cron jobs", "this cron profile is intentionally trusted",
+)
 
 
 def _get_approval_transport_config() -> tuple[str, str | None]:
