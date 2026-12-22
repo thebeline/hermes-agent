@@ -114,7 +114,6 @@ import {
   openSessionTile,
   patchSessionTile,
   publishSessionState,
-  releaseSessionOwnerHold,
   type SessionTileWorkspaceScope,
   type TileDock
 } from '@/store/session-states'
@@ -138,6 +137,7 @@ import { useArchiveActions } from './archive-actions'
 import { branchThroughRowId, noBranchText, selectMessageBranch } from './branch-boundary'
 import { branchCreateKey } from './branch-create-key'
 import type { SessionCreateOverrides } from './create-overrides'
+import { finishOffscreenCreate } from './created-offscreen'
 import { markSessionCreatedThisRun, sessionCreatedThisRun } from './created-this-run'
 import { clearNotificationsForDeletion, sessionDeletionPolicy } from './deletion-owner'
 import { captureDisplayHydration } from './display-hydration'
@@ -617,24 +617,10 @@ export function useSessionActions({
         })
 
         if (drift) {
-          console.warn('[submit-drift-abort]', drift, { phase: 'mid-create' })
-
-          // Close on the backend that minted the session: the ambient socket
-          // is a different machine/profile for a routed create and would
-          // 4001 while the orphan lives on (and later ws-orphan-reaps) there.
-          const closeCreated = capturedRoute
-            ? requestGatewayForAgent(capturedRoute.connectionId, capturedRoute.profile, 'session.close', {
-                session_id: created.session_id
-              })
-            : requestGateway('session.close', { session_id: created.session_id })
-
-          await closeCreated.catch(() => undefined)
-
-          if (stored) {
-            releaseSessionOwnerHold(stored)
-          }
-
-          return null
+          return finishOffscreenCreate({
+            capturedRoute, created, createIntent, createIntentRef, createOverrides, drift,
+            ensureSessionState, preview, requestGateway, stored, updateSessionState
+          })
         }
 
         resetViewSync()
