@@ -942,13 +942,17 @@ def _gateway_notify_cb(session_key: str):
 def _ask_result_approver(spec, command: str, description: str, keys: list[str], *, findings=None,
                          effect: Any = None, once_only: bool = False) -> dict | None:
     route = get_current_session_key()
-    if (not approval_context.is_executing_result_owner(route) or _is_single_query_approval_context()
-            or not _is_unattended_turn_approval_context() or detached_fork_origin()):
+    if _is_single_query_approval_context() or not _is_unattended_turn_approval_context() or detached_fork_origin():
         return None
     lease = notify_lease.current(route)
     with _lock:
-        if (lease is not None and not lease.active) or _registered_notify_locked(route) is None:
+        if lease is not None and not lease.active:
             return None
+        dispatch_notify = lease.callback if lease is not None else None
+        if dispatch_notify is None and _registered_notify_locked(route) is None:
+            return None
+    if not approval_context.is_current_result_owner(route, dispatch_notify):
+        return None
     if findings is not None and any(not _is_permanently_approved(key) for key in detect_remote_writes(command)):
         return None
     if not spec.smart_denied and findings is not None:

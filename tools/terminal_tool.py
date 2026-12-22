@@ -1117,7 +1117,7 @@ def _command_requires_pipe_stdin(command: str) -> bool:
 
 
 from tools.terminal_tool_guards import (
-    _foreground_background_guidance, _safe_command_preview, _validate_workdir,
+    _ApprovalVerdict, _foreground_background_guidance, _safe_command_preview, _validate_workdir,
     gateway_lifecycle_block, locked_skill_block, self_repo_block, trailing_amp_background_command,
 )
 from tools.terminal_tool_background import _YIELDED_NOTE, spawn_background_process, yield_to_background_handler
@@ -1283,19 +1283,6 @@ class _Rejected(Exception):
     def __init__(self, result_json: str):
         super().__init__(result_json)
         self.result_json = result_json
-
-
-@dataclass
-class _ApprovalVerdict:
-    """Outcome of the pre-exec guard pass.
-
-    ``note`` is the audit note attached to the result. ``approved_run`` is True
-    when a human approved it or its caller vetted it via ``force``; it drives
-    the clean-interrupt-slate clear before ``env.execute`` so an approved command
-    can't be SIGINT-killed by a bit that landed during the approval-wait.
-    """
-    note: Optional[str] = None
-    approved_run: bool = False
 
 
 def _run_approval_guards(command: str, env_type: str, config: dict[str, Any], *, force: bool) -> _ApprovalVerdict:
