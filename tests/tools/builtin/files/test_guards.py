@@ -720,6 +720,43 @@ def test_protected_write_prompt_skips_the_diff_for_a_huge_file(tmp_path, monkeyp
     assert "too large to diff" in shown and "partial preview" in shown
 
 
+def test_protected_write_shows_one_edit_deep_in_a_large_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agents = tmp_path / "AGENTS.md"
+    prefix, suffix = "keep before\n" * 25_000, "keep after\n" * 25_000
+    agents.write_text(prefix + "old rule\n" + suffix, encoding="utf-8")
+    shown = _denied_prompt(monkeypatch, tmp_path, lambda: write_file_tool(
+        str(agents), prefix + "new rule\n" + suffix, task_id="tprev"))
+    assert "@@ -24998,7 +24998,7 @@" in shown
+    assert {"-old rule", "+new rule", " keep after"} <= set(shown.splitlines())
+    assert "partial preview" not in shown
+
+
+@pytest.mark.parametrize("repetitive", [False, True])
+def test_protected_write_shows_distant_edits_in_separate_hunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repetitive: bool,
+) -> None:
+    agents = tmp_path / "AGENTS.md"
+    lines = [("- item\n" if i % 2 == 0 else "\n") if repetitive else f"rule {i}\n" for i in range(20_000)]
+    agents.write_text("".join(lines), encoding="utf-8")
+    lines[19_990] = "end edit\n"
+    lines[10:11] = ["start edit\n", "extra line\n"]
+    shown = _denied_prompt(monkeypatch, tmp_path, lambda: write_file_tool(
+        str(agents), "".join(lines), task_id="tprev"))
+    assert "@@ -8,7 +8,8 @@" in shown and "@@ -19988,7 +19989,7 @@" in shown
+    assert {"+start edit", "+extra line", "+end edit"} <= set(shown.splitlines())
+    assert "partial preview" not in shown
+
+
+def test_protected_write_fallback_starts_at_the_changed_region(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agents = tmp_path / "AGENTS.md"
+    prefix, suffix = "unrelated before\n" * 5000, "unrelated after\n" * 5000
+    agents.write_text(prefix + "old\n" * 1200 + suffix, encoding="utf-8")
+    shown = _denied_prompt(monkeypatch, tmp_path, lambda: write_file_tool(
+        str(agents), prefix + "new\n" * 1200 + suffix, task_id="tprev"))
+    assert "too large to diff" in shown and "line 5001" in shown
+    assert "\nnew\n" in shown and "unrelated" not in shown
+
+
 def test_protected_patch_replace_all_says_so(tmp_path, monkeypatch):
     agents = tmp_path / "AGENTS.md"
     agents.write_text("x\nx\n", encoding="utf-8")

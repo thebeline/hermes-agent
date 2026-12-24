@@ -10,7 +10,6 @@ deny), ``_check_binary_document_write``, ``_check_protected_instruction_write``
 whole-file overwrite of content this task never saw or that changed since.
 """
 
-import difflib
 import fnmatch
 import hashlib
 import logging
@@ -281,9 +280,111 @@ _NO_HUMAN = "requires approval but no interactive user or gateway is present to 
 
 
 _PROTECTED_PREVIEW_MAX_CHARS = 1500
-# difflib can go quadratic; past this many characters (current + proposed) the prompt shows the new
-# content instead, so a huge file cannot stall the approval before the user is asked.
-_PROTECTED_DIFF_MAX_CHARS = 400_000
+_DIFF_MATCH_BUDGET = 180_000
+_DIFF_MAX_EDITS = 256  # bounds the saved diagonal history, even for very large inputs
+_Edit = tuple[int, int, int, int]  # old start, new start, old end, new end (exclusive)
+
+
+def _edit_step(previous: dict[int, int], diagonal: int) -> tuple[int, int, int]:
+    """Return the predecessor and the old coordinate after one insert/delete."""
+    left, right = previous.get(diagonal - 1, -1), previous.get(diagonal + 1, -1)
+    if left < right:
+        return right, right - diagonal - 1, right
+    return left, left - diagonal + 1, left + 1
+
+
+def _trace_edits(trace: list[dict[int, int]], x: int, y: int, offset: int) -> list[_Edit]:
+    edits: list[_Edit] = []
+    for previous in reversed(trace[1:]):
+        diagonal = x - y
+        x, y, after_x = _edit_step(previous, diagonal)
+        start = x + offset, y + offset
+        end = after_x + offset, after_x - diagonal + offset
+        if edits and end == edits[-1][:2]:
+            end = edits.pop()[2:]
+        edits.append((*start, *end))
+    return edits[::-1]
+
+
+def _bounded_edits(old: list[str], new: list[str], offset: int) -> list[_Edit] | None:
+    # Myers: extend only the furthest path on each diagonal. Cost follows the
+    # number of edits and lines actually compared, not the repeated-line cross product.
+    trace = [{1: 0}]
+    work = 0
+    budget = _DIFF_MATCH_BUDGET + 4 * max(len(old), len(new))
+    for distance in range(min(len(old) + len(new), _DIFF_MAX_EDITS) + 1):
+        frontier: dict[int, int] = {}
+        for diagonal in range(-distance, distance + 1, 2):
+            _, _, x = _edit_step(trace[-1], diagonal)
+            start = x
+            y = x - diagonal
+            while x < len(old) and y < len(new) and old[x] == new[y]:
+                x += 1
+                y += 1
+            work += x - start + 1
+            if work > budget:
+                return None
+            if x == len(old) and y == len(new):
+                return _trace_edits(trace, x, y, offset)
+            frontier[diagonal] = x
+        trace.append(frontier)
+    return None
+
+
+def _unified_range(start: int, end: int) -> str:
+    length = end - start
+    return str(start + 1) if length == 1 else f"{start + bool(length)},{length}"
+
+
+def _unified_hunks(old: list[str], new: list[str], edits: list[_Edit], context: int) -> str:
+    hunks: list[list[_Edit]] = []
+    for edit in edits:
+        if not hunks or edit[0] - hunks[-1][-1][2] > 2 * context:
+            hunks.append([])
+        hunks[-1].append(edit)
+    lines: list[str] = []
+    for hunk in hunks:
+        old_start, new_start, *_ = hunk[0]
+        _, _, old_end, new_end = hunk[-1]
+        cursor = max(0, old_start - context)
+        old_range = _unified_range(cursor, min(len(old), old_end + context))
+        new_range = _unified_range(max(0, new_start - context), min(len(new), new_end + context))
+        lines.append(f"@@ -{old_range} +{new_range} @@")
+        for a, b, c, d in hunk:
+            lines.extend(" " + line for line in old[cursor:a])
+            lines.extend("-" + line for line in old[a:c])
+            lines.extend("+" + line for line in new[b:d])
+            cursor = c
+        lines.extend(" " + line for line in old[cursor:cursor + context])
+    return "\n".join(lines)
+
+
+def _write_diff(old: str, payload: str) -> str:
+    old_lines, new_lines = old.splitlines(), payload.splitlines()
+    common = min(len(old_lines), len(new_lines))
+    start = 0
+    while start < common and old_lines[start] == new_lines[start]:
+        start += 1
+    old_end, new_end = len(old_lines), len(new_lines)
+    if start == old_end == new_end:
+        return "(no change)" if old == payload else "(only line endings change)"
+    while old_end > start and new_end > start and old_lines[old_end - 1] == new_lines[new_end - 1]:
+        old_end -= 1
+        new_end -= 1
+
+    old_middle, new_middle = old_lines[start:old_end], new_lines[start:new_end]
+    edits = _bounded_edits(old_middle, new_middle, start)
+    if edits is None:
+        label = "new content" if new_middle else "removed content"
+        excerpt = "\n".join(new_middle or old_middle)
+        return f"(changed region too large to diff: showing {label} from line {start + 1}, not a full diff)\n{excerpt}"
+
+    # Unusually wide context must not fill the short preview before the first change.
+    context = 3
+    edges = old_lines[max(0, start - context):start] + old_lines[old_end:old_end + context]
+    if sum(len(line) + 2 for line in edges) > _PROTECTED_PREVIEW_MAX_CHARS // 4:
+        context = 0
+    return _unified_hunks(old_lines, new_lines, edits, context)
 
 
 def _protected_instruction_preview(op: str, path: str, payload: str, *, old: str | None = None,
@@ -297,16 +398,8 @@ def _protected_instruction_preview(op: str, path: str, payload: str, *, old: str
     payload cannot hide its end past the cut, and says it is partial. Terminal escapes and control
     characters are stripped; gateway renderers size their code fence from the text (``code_fence``).
     """
-    if body is None and old is not None and len(old) + len(payload) > _PROTECTED_DIFF_MAX_CHARS:
-        body = f"(current file too large to diff: showing the new content)\n{payload}"
-    elif body is None and old is not None:
-        # Lines without their endings, so a last line lacking "\n" cannot run into the next diff line;
-        # the ---/+++ header is dropped, the path is already on the first line.
-        body = "\n".join(list(difflib.unified_diff(old.splitlines(), payload.splitlines(), lineterm=""))[2:])
-        if not body:
-            body = "(no change)" if old == payload else "(only line endings change)"
-    elif body is None:
-        body = payload
+    if body is None:
+        body = payload if old is None else _write_diff(old, payload)
     # Redact BEFORE cutting: a secret sliced by the cut loses the prefix or ``KEY=`` that identifies it.
     body = redact_approval_display(sanitize_display_text(body))
     cap = _PROTECTED_PREVIEW_MAX_CHARS
