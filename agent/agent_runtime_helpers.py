@@ -1028,7 +1028,7 @@ def extract_reasoning(agent, assistant_message) -> Optional[str]:
 
     def _add(text) -> None:
         text = flatten_message_text(text, sep="")
-        if text and text not in parts:
+        if text and not any(text in part for part in parts):  # a detail repeats one block of a joined field
             parts.append(text)
     _add(getattr(assistant_message, "reasoning", None))
     _add(getattr(assistant_message, "reasoning_content", None))
