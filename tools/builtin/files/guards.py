@@ -16,6 +16,8 @@ import hashlib
 import logging
 import os
 import unicodedata
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 from agent.file_safety import deny_key, get_nt_namespace_error, is_pseudo_filesystem_write_path
@@ -319,6 +321,14 @@ def _protected_instruction_preview(op: str, path: str, payload: str, *, old: str
     return sanitize_display_text(f"{op} {path}\n{footer}\n{body.rstrip(chr(10))}")
 
 
+def _write_approval_display(preview: Callable[[], str] | None, label: str) -> str:
+    try:
+        return redact_approval_display((preview() if preview is not None else None) or label)
+    except Exception:  # a broken preview must never skip the prompt
+        logger.warning("write approval preview failed; prompting with the target label", exc_info=True)
+        return redact_approval_display(label)
+
+
 def _request_protected_instruction_approval(reasons: list[str], task_id: str = "default",
                                             preview=None) -> str | None:
     """Ask the human to approve a write to protected instruction file(s); ``None`` when approved.
@@ -335,14 +345,7 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
         f"Write to protected agent-instruction file(s): {targets}. "
         "These files steer future agent behavior; approval is always "
         "required (not bypassed by auto-approve).")
-    try:
-        display = (preview() if preview is not None else None) or f"<write to {targets}>"
-    except Exception:  # boundary: a broken preview must degrade to the label, never skip the prompt
-        logger.warning("protected-write preview failed; prompting with the target label", exc_info=True)
-        display = f"<write to {targets}>"
-    # The prompt now carries file content: hooks and the gateway payload get the same redacted text
-    # as the screen (secrets masked, bidi/TAG made visible). Idempotent with the surfaces' own pass.
-    display = redact_approval_display(display)
+    display = _write_approval_display(preview, f"<write to {targets}>")
     blocked = (
         f"BLOCKED: write to protected agent-instruction file(s) ({targets}) "
         "{why} The user has NOT consented to this write. Do NOT retry it or "
@@ -436,7 +439,8 @@ _APPROVAL_WRITE_CLASSES = {
 }
 
 
-def _check_approval_required_write(paths: list[str], task_id: str = "default") -> str | None:
+def _check_approval_required_write(paths: list[str], task_id: str = "default",
+                                   preview: Callable[[], str] | None = None) -> str | None:
     """Gate a write/patch touching an approval-required path (``~/.ssh/config`` can steer
     execution via ``ProxyCommand``; shell rc files run at login). Routine gate: once/session/always,
     honors --yolo, fail-closed without an interactive/gateway channel. Each class is gated under
@@ -474,6 +478,7 @@ def _check_approval_required_write(paths: list[str], task_id: str = "default") -
             pattern_key=pattern_key,
             description=description,
             display_target=f"<write to {display_targets}>",
+            preview=partial(_write_approval_display, preview),
             cron_deny_message=blocked.format(why="requires approval but this cron session denies it."),
             single_query_deny_message=blocked.format(
                 why="requires approval but single-query (-q) sessions run "

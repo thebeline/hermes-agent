@@ -851,7 +851,7 @@ def _write_precheck_error(paths: list[str], content_paths: list[str], task_id: s
         if err:
             return err
     return (_check_protected_instruction_write(paths, task_id, preview)
-            or _check_approval_required_write(paths, task_id))
+            or _check_approval_required_write(paths, task_id, preview))
 
 
 def _write_file_preview(path: str, content: str, task_id: str):
@@ -1035,10 +1035,11 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
     cross-PROFILE guard it was named for no longer exists).
     """
     # write_file checks the binary-document guard before the mirror guard.
+    preview = _write_file_preview(path, content, task_id)
     err = (_check_sensitive_path(path, task_id)
            or _check_binary_document_write(path, task_id)
-           or _check_protected_instruction_write([path], task_id, _write_file_preview(path, content, task_id))
-           or _check_approval_required_write([path], task_id)
+           or _check_protected_instruction_write([path], task_id, preview)
+           or _check_approval_required_write([path], task_id, preview)
            or (None if cross_profile else _check_cross_profile_path(path, task_id)))
     if not err and _is_internal_file_tool_content(content):
         err = ("Refusing to write internal read_file display text as file content. "
