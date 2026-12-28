@@ -6,6 +6,7 @@ import { TitlebarIcon } from '@/app/shell/titlebar-icon'
 import { useI18n } from '@/i18n'
 
 import { $openSheet, toggleShellSheet } from './shell-sheet'
+import { useWindowSessionStatus } from './window-session-status'
 
 export interface CompactNavButtonProps {
   /** Accessible name override (e.g. chat's combined navigation + chats drawer). */
@@ -24,13 +25,14 @@ export interface CompactNavButtonProps {
 export function CompactNavButton({ label, onToggle, open }: CompactNavButtonProps = {}) {
   const { t } = useI18n()
   const navOpen = useStore($openSheet) === 'nav'
+  const status = useWindowSessionStatus()
   const expanded = open ?? navOpen
-  const ariaLabel = label ?? (expanded ? t.titlebar.hideSidebar : t.titlebar.showSidebar)
+  const baseLabel = label ?? (expanded ? t.titlebar.hideSidebar : t.titlebar.showSidebar)
 
   return (
     <button
       aria-expanded={expanded}
-      aria-label={ariaLabel}
+      aria-label={status ? `${baseLabel} · ${status.label}` : baseLabel}
       className="portal-compact-nav-button [-webkit-app-region:no-drag]"
       data-slot="compact-nav-toggle"
       onClick={onToggle ?? (() => toggleShellSheet('nav'))}
@@ -38,6 +40,7 @@ export function CompactNavButton({ label, onToggle, open }: CompactNavButtonProp
       type="button"
     >
       <TitlebarIcon name="menu" size="1em" />
+      {status?.dot}
     </button>
   )
 }

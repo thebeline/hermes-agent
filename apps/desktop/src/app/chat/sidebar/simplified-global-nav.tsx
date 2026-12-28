@@ -73,6 +73,7 @@ import { routineNeedsAttention } from '../../routines/routine-model'
 import { useRoutinesCopy } from '../../routines/routines-copy'
 import { selectRoutine } from '../../routines/routines-store'
 import { $openSheet } from '../../shell/shell-sheet'
+import { useWindowSessionStatus } from '../../shell/window-session-status'
 import type { SidebarNavItem } from '../../types'
 
 import { INBOX_NAV_ITEM, inboxNavShown } from './inbox-nav-badge'
@@ -140,6 +141,7 @@ interface RailButtonProps {
   metric?: IaAction
   onNavigate: () => void
   panel: null | PanelToggle
+  sessionStatus?: ReturnType<typeof useWindowSessionStatus>
   /** Where the splash points; unset falls back to `area`, null keeps this button off the map. */
   spot?: null | string
 }
@@ -158,11 +160,13 @@ function RailButton({
   metric,
   onNavigate,
   panel,
+  sessionStatus,
   spot
 }: RailButtonProps) {
   const { t } = useI18n()
-  const description = unreadCount > 0 ? t.inbox.unreadCount(unreadCount) : alert
-  const tipLabel = description ? `${label} · ${description}` : label
+  const description = unreadCount > 0 ? t.inbox.unreadCount(unreadCount) : (alert ?? sessionStatus?.label)
+  const hint = panel?.label ?? label
+  const tipLabel = description ? `${hint} · ${description}` : hint
   const handleClick = () => {
     if (metric) {
       recordIaAction(metric)
@@ -198,6 +202,7 @@ function RailButton({
     >
       <span aria-hidden className="portal-nav-row-icon">
         {children}
+        {sessionStatus?.dot}
         {alert && <span aria-hidden className="portal-nav-row-dot" data-slot="rail-alert" />}
         {unreadCount > 0 && <span aria-hidden data-slot="rail-alert" data-tone="news" />}
       </span>
@@ -213,7 +218,7 @@ function RailButton({
   return (
     <Tip
       disabled={!collapsed}
-      label={panel ? <TipKeybindLabel actionId="view.toggleSidebar" text={panel.label} /> : tipLabel}
+      label={panel ? <TipKeybindLabel actionId="view.toggleSidebar" text={tipLabel} /> : tipLabel}
       placement="left-rail"
     >
       {row}
@@ -829,6 +834,7 @@ export function SimplifiedGlobalNav({ onNavigate, footer }: SimplifiedGlobalNavP
   const inboxAvailable = useStore($inboxAvailable)
   const inboxUnreadCount = useStore($inboxUnreadCount)
   const routinesAlert = useRoutinesAlert()
+  const sessionStatus = useWindowSessionStatus()
   useIaNavigationMetrics(view)
   // (the session list, the profile switcher), so a nav preference never moves or hides them, just as
   // Settings stays at the foot. The rest are classic's nav rows by the same ids, and plugin pages.
@@ -953,6 +959,7 @@ export function SimplifiedGlobalNav({ onNavigate, footer }: SimplifiedGlobalNavP
   const primaryItems = items.slice(0, pluginSplit)
   const pluginItems = items.slice(pluginSplit)
 
+  const chatPanel = panelFor('chat', view === 'chat')
   const renderRailItem = (item: (typeof items)[number]) => (
     <RailButton
       active={item.active}
@@ -966,7 +973,8 @@ export function SimplifiedGlobalNav({ onNavigate, footer }: SimplifiedGlobalNavP
         RAIL_LANDINGS[item.area]?.()
         onNavigate(item)
       }}
-      panel={panelFor(item.area, item.active)}
+      panel={item.area === 'chat' ? chatPanel : panelFor(item.area, item.active)}
+      sessionStatus={item.area === 'chat' && (compact || !chatPanel?.shown) ? sessionStatus : null}
       spot={item.spot}
       unreadCount={item.area === 'inbox' ? inboxUnreadCount : undefined}
     >

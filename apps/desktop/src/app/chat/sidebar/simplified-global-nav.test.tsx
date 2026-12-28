@@ -5,11 +5,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { connectionsCopy } from '@/app/capabilities/connectors/redesign/connections-copy'
 import { NotificationBell } from '@/app/discovery/notification-tray'
+import { $narrowOverlayPaneIds } from '@/components/pane-shell/narrow-overlay-state'
 import { group, split } from '@/components/pane-shell/tree/model'
 import { $layoutTree, noteActiveTreeGroup } from '@/components/pane-shell/tree/store'
 import { RootTooltipProvider } from '@/components/ui/tooltip'
 import type { CronJob } from '@/hermes'
 import { en } from '@/i18n/en'
+import { createClientSessionState } from '@/lib/chat-runtime'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $cronJobs } from '@/store/cron'
 import {
@@ -24,7 +26,9 @@ import {
 import { $inboxAvailable, $inboxUnreadCount } from '@/store/inbox'
 import { $sidebarOpen, setSidebarOpen } from '@/store/layout'
 import { $machineVersions, machineVersionFrom } from '@/store/machine-versions'
-import { $selectedStoredSessionId } from '@/store/session'
+import { $selectedStoredSessionId, $sessions } from '@/store/session'
+import { $sessionStates } from '@/store/session-states'
+import { $shellChoice } from '@/store/shell-variant'
 import {
   $updateApply,
   $updateOverlayOpen,
@@ -32,6 +36,7 @@ import {
   $updateStatus,
   resetUpdateApplyState
 } from '@/store/updates'
+import { makeSessionInfo } from '@/test/session-info'
 
 import { usePageSidebarOpen } from '../../overlays/page-sidebar'
 import { $widthClass } from '../../redesign/breakpoints'
@@ -249,7 +254,7 @@ it('leaves an overlay for the chat from Chats while a chat tile has focus', () =
 describe('the open destination folds its own panel (Figma 1054:20985 / 1054:21668)', () => {
   afterEach(() => {
     act(() => setSidebarOpen(true))
-    $widthClass.set('wide')
+    act(() => $widthClass.set('wide'))
   })
 
   async function tooltipOf(button: HTMLElement) {
@@ -303,6 +308,58 @@ describe('the open destination folds its own panel (Figma 1054:20985 / 1054:2166
       </MemoryRouter>
     )
   }
+
+  it.each([
+    ['needs-input', en.sidebar.row.needsInput, { needsInput: true }, false],
+    ['unread', en.titlebar.unreadSessions(1), {}, true],
+    ['working', en.sidebar.row.statusWorking, { busy: true }, false],
+    [null, null, {}, false]
+  ] as const)('shows Chats status %s when the rail needs to carry it', async (state, description, live, unread) => {
+    const previous = [$shellChoice.get(), $narrowOverlayPaneIds.get(), $sessions.get(), $sessionStates.get()] as const
+    $shellChoice.set(true)
+    $widthClass.set('compact')
+    $narrowOverlayPaneIds.set(new Set(['sessions']))
+    setSidebarOpen(true)
+
+    try {
+      mountRouted('/')
+      const chats = screen.getByRole('button', { name: en.simplifiedAgents.chats })
+      const check = (shown: boolean) => {
+        const dot = chats.querySelector('.portal-nav-row-icon [data-state]')
+        expect(dot?.getAttribute('data-state') ?? null).toBe(shown ? state : null)
+        expect(chats.getAttribute('aria-description')).toBe(shown ? description : null)
+        expect(chats.getAttribute('aria-label')).toBe(en.simplifiedAgents.chats)
+      }
+
+      act(() => {
+        $sessions.set([makeSessionInfo({ id: 'other-chat', unread })])
+        $sessionStates.set({ 'other-chat': { ...createClientSessionState('other-chat'), ...live } })
+      })
+      expect(chats.getAttribute('aria-expanded')).toBe('true')
+      check(true)
+      if (description) {
+        expect(await tooltipOf(chats)).toContain(description)
+      }
+
+      act(() => $widthClass.set('wide'))
+      expect(chats.getAttribute('aria-expanded')).toBe('true')
+      check(false)
+      fireEvent.click(chats)
+      check(true)
+      fireEvent.click(chats)
+      fireEvent.click(screen.getByRole('button', { name: en.simplifiedAgents.library }))
+      expect($sidebarOpen.get()).toBe(true)
+      expect(chats.hasAttribute('aria-expanded')).toBe(false)
+      check(true)
+    } finally {
+      act(() => {
+        $shellChoice.set(previous[0])
+        $narrowOverlayPaneIds.set(previous[1])
+        $sessions.set(previous[2])
+        $sessionStates.set(previous[3])
+      })
+    }
+  })
 
   it.each([en.simplifiedAgents.library, en.profiles.title])('keeps a hidden chat list hidden after a trip to %s and back', label => {
     $widthClass.set('wide')
