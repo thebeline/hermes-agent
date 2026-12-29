@@ -9,6 +9,7 @@ import { botWorkspaceOwnerKey } from '@/plugins/hermes-bots/routing'
 import type { RosterRow } from '@/plugins/hermes-bots/types'
 import * as profile from '@/store/profile'
 import { $selectedStoredSessionId } from '@/store/session'
+import { currentUserSessionOpen } from '@/store/session-open-intent'
 import { $sessionTiles } from '@/store/session-states'
 
 import { SimplifiedBotChatRow } from './simplified-bot-chat-row'
@@ -57,6 +58,13 @@ it('only opens on click and preserves the exact gateway and target profile', () 
     // A failed open's toast names the agent as this row does.
     { label: 'Alpha' }
   )
+})
+
+it('counts as the user opening a chat, so the phone drawer closes', () => {
+  render(<SimplifiedBotChatRow agent={agent} />)
+  const before = currentUserSessionOpen()
+  fireEvent.click(screen.getByRole('button', { name: 'Alpha' }))
+  expect(currentUserSessionOpen()).toBe(before + 1)
 })
 
 it('shows progress and selection only on the matching owner and focused canonical chat', () => {

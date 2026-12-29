@@ -36,6 +36,7 @@ import { $botSections, botSectionId, createBotSection, moveBotsToSection } from 
 import { refreshFleetRoster } from '@/store/fleet-roster'
 import { notify, notifyError } from '@/store/notifications'
 import { refreshProfiles } from '@/store/profile'
+import { noteUserSessionOpen } from '@/store/session-open-intent'
 
 import { useAgentRosterRow } from '../agent-sections'
 import { agentOwner, type SimplifiedAgent } from '../use-simplified-agents'
@@ -167,7 +168,12 @@ export function PortalBotAgentItems({ agent, kit }: { agent: SimplifiedAgent; ki
   return (
     <>
       <kit.Separator />
-      <kit.Item onSelect={() => void openRosterBot(bot, { intent: 'tab', label: agent.label })}>
+      <kit.Item
+        onSelect={() => {
+          noteUserSessionOpen()
+          void openRosterBot(bot, { intent: 'tab', label: agent.label })
+        }}
+      >
         <Codicon aria-hidden name="go-to-file" size="1rem" />
         <span>Open in new tab</span>
       </kit.Item>
