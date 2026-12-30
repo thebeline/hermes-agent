@@ -1040,3 +1040,34 @@ export function useComposerDraft({
     takeDraftRetry
   }
 }
+
+export function dictationDraft(
+  draft: ReturnType<typeof useComposerDraft>,
+  attachmentCount: number,
+  partial: string | undefined,
+  cancelDictation: () => void,
+  blocked: () => boolean
+) {
+  const spoken = partial?.trim()
+
+  // Use the displayed words, not a later final. Sync even the last unpainted keystroke first.
+  const withDictation = (action: () => void) => {
+    if (spoken) {
+      if (blocked()) {
+        return
+      }
+
+      draft.syncDraftFromEditor()
+      cancelDictation()
+      draft.insertText(spoken)
+    }
+
+    action()
+  }
+
+  return {
+    hasPayload: (typed: boolean) => typed || !!spoken || attachmentCount > 0,
+    isSteerableText: draft.hasText ? draft.isSteerableText : !!spoken && !SLASH_COMMAND_RE.test(spoken),
+    withDictation
+  }
+}

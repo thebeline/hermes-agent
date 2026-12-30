@@ -195,8 +195,12 @@ export function useVoiceRecorder({
         return
       }
 
-      const transcript =
-        (await liveTranscript(dictation)) ?? (await onTranscribeAudio(result.audio, dictation.owner)).trim()
+      const final = await liveTranscript(dictation)
+      if (!live()) {
+        return
+      }
+
+      const transcript = final ?? (await onTranscribeAudio(result.audio, dictation.owner)).trim()
 
       if (!live()) {
         return

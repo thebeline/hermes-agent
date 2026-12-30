@@ -84,7 +84,7 @@ import { useCardWaitingSubmit } from './hooks/use-card-waiting-submit'
 import { useComposerBusyInput } from './hooks/use-composer-busy-input'
 import { useComposerComposing } from './hooks/use-composer-composing'
 import { composerEnterGuard, controlsDisabled, useComposerConnection } from './hooks/use-composer-connection'
-import { useComposerDraft } from './hooks/use-composer-draft'
+import { dictationDraft, useComposerDraft } from './hooks/use-composer-draft'
 import { useComposerDrop } from './hooks/use-composer-drop'
 import { useComposerEditorFlush } from './hooks/use-composer-editor-flush'
 import { useComposerEscCancel } from './hooks/use-composer-esc-cancel'
@@ -652,7 +652,6 @@ export const ChatBar = memo(function ChatBar({
     insertInlineRefs,
     insertText,
     isHelpHint,
-    isSteerableText,
     loadIntoComposer,
     rememberDraftRetry,
     requestMainFocus,
@@ -765,21 +764,7 @@ export const ChatBar = memo(function ChatBar({
     sessionKey: activeQueueSessionKey
   })
 
-  const hasComposerPayload = hasText || attachments.length > 0
-  const { cardWaiting } = useCardWaitingSubmit(sessionId ?? null, busy, hasComposerPayload)
   const replyPaused = queueableReplyPause(useReplyPaused(activeQueueSessionKey, sessionId), connectionUnusable, backendTransition)
-
-  const { busyAction, canSteer, canSubmit } = deriveBusySubmitState({
-    attachmentCount: attachments.length,
-    blockingPrompt,
-    busy,
-    busyInputMode,
-    compacting,
-    hasComposerPayload,
-    hasReplyTarget: pendingReply,
-    hasSteerHandler: !!onSteer,
-    isSteerableText
-  })
 
   // Resting / reconnecting / starting placeholder text, re-rolled only on a real
   // conversation change.
@@ -1370,16 +1355,8 @@ export const ChatBar = memo(function ChatBar({
       event.preventDefault()
 
       if (busy && !composerControlsDisabled) {
-        // As with plain Enter, source the just-typed content from the DOM so a
-        // fast keypress cannot queue a stale draft.
-        const editorText = liveComposerDraft(editorRef.current, draftRef.current)
-
-        if (editorText !== draftRef.current) {
-          draftRef.current = editorText
-          setComposerText(editorText)
-        }
-
-        queueDraft()
+        syncDraftFromEditor()
+        withDictation(queueDraft)
       }
 
       return
@@ -1395,7 +1372,7 @@ export const ChatBar = memo(function ChatBar({
       // would drain the queue instead of sending. submitDraft() re-syncs and
       // sends the live editor text.
       const editorText = liveComposerDraft(editorRef.current, draftRef.current)
-      const hasLivePayload = editorText.trim().length > 0 || attachments.length > 0
+      const hasLivePayload = hasPayload(!!editorText.trim())
 
       if (blockEnter(hasLivePayload)) {
         return
@@ -1426,7 +1403,7 @@ export const ChatBar = memo(function ChatBar({
         return
       }
 
-      submitDraft()
+      withDictation(submitDraft)
 
       return
     }
@@ -1488,7 +1465,7 @@ export const ChatBar = memo(function ChatBar({
         return
       }
 
-      if (hasComposerPayload) {
+      if (hasText || attachments.length > 0) {
         submitDraft()
       }
     },
@@ -1501,6 +1478,33 @@ export const ChatBar = memo(function ChatBar({
     target: scope.target
   })
   cancelVoicePendingRef.current = cancelVoicePending
+
+  const { hasPayload, isSteerableText, withDictation } = dictationDraft(
+    draft,
+    attachments.length,
+    voiceActivityState.partial,
+    cancelDictation,
+    () => composingRef.current || blockEnter(true)
+  )
+  const hasComposerPayload = hasPayload(hasText)
+  const { cardWaiting } = useCardWaitingSubmit(sessionId ?? null, busy, hasComposerPayload)
+  const { busyAction, canSteer, canSubmit } = deriveBusySubmitState({
+    attachmentCount: attachments.length,
+    blockingPrompt,
+    busy,
+    busyInputMode,
+    compacting,
+    hasComposerPayload,
+    hasReplyTarget: pendingReply,
+    hasSteerHandler: !!onSteer,
+    isSteerableText
+  })
+
+  const queue = () => {
+    closeTrigger()
+    withDictation(queueDraft)
+  }
+  const steer = () => withDictation(() => steerDraft('steer'))
 
   // Global Esc-to-cancel when the chat (not the composer input) has focus. A recording
   // dictation owns Escape first; otherwise this is the Stop-button halt (parks the queue).
@@ -1559,7 +1563,7 @@ export const ChatBar = memo(function ChatBar({
     <ComposerControls
       autoSpeak={autoSpeak}
       busy={busy}
-      {...pausedReplyControls(activePausedReply(replyPaused, sessionLoading), busyAction, canSteer ? () => steerDraft('steer') : undefined)}
+      {...pausedReplyControls(activePausedReply(replyPaused, sessionLoading), busyAction, canSteer ? steer : undefined)}
       canSubmit={canSubmit}
       cardWaiting={cardWaiting}
       compactModelPill={poppedOut || compactPill}
@@ -1579,11 +1583,7 @@ export const ChatBar = memo(function ChatBar({
       hideModelPill={guidedChat}
       minimal={minimal || chatOnboardingSolo}
       onDictate={dictate}
-      onQueue={() => {
-        // Queueing clears the draft too, so the list over it closes with it.
-        closeTrigger()
-        queueDraft()
-      }}
+      onQueue={queue}
       onToggleAutoSpeak={handleToggleAutoSpeak}
       redesigned={redesigned}
       state={state}
@@ -1803,7 +1803,7 @@ export const ChatBar = memo(function ChatBar({
               // The send clears the text an open completion list was built
               // from; a list left open would take the next Enter or Tab.
               closeTrigger()
-              submitDraft()
+              withDictation(submitDraft)
             }}
             ref={composerRef}
           >
@@ -1906,13 +1906,10 @@ export const ChatBar = memo(function ChatBar({
                       onPickFilesOrPhotos={onPickFilesOrPhotos}
                       onPickFolders={onPickFolders}
                       onPickImages={onPickImages}
-                      onQueue={() => {
-                        closeTrigger()
-                        queueDraft()
-                      }}
+                      onQueue={queue}
                       onRemoveAttachment={onRemoveAttachment}
                       onStartConversation={startConversation}
-                      onSteer={() => steerDraft('steer')}
+                      onSteer={steer}
                       onStop={haltRun}
                       onToggleAutoSpeak={handleToggleAutoSpeak}
                       profile={profile}

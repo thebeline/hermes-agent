@@ -1,22 +1,38 @@
 // @vitest-environment jsdom
 import { AssistantRuntimeProvider, useExternalStoreRuntime } from '@assistant-ui/react'
 import type { ThreadMessageLike } from '@assistant-ui/react'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { atom } from 'nanostores'
 import { useLayoutEffect } from 'react'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { I18nProvider } from '@/i18n'
+import * as sttGate from '@/lib/stt-gate'
+import * as voiceConfig from '@/lib/voice-client-direct'
+import * as voiceStream from '@/lib/voice-stream'
 import { $approvalModes } from '@/store/approval-mode'
+import { clearQueuedPrompts, getQueuedPrompts } from '@/store/composer-queue'
 import { setInterfaceMode } from '@/store/interface-mode'
 import { $gatewayState } from '@/store/session'
 import { $shellChoice } from '@/store/shell-variant'
 
 import { PortalComposer } from './portal/portal-composer'
-import type { ChatBarState } from './types'
+import { RICH_INPUT_SLOT } from './rich-editor'
+import type { ChatBarProps, ChatBarState } from './types'
 
 import { ChatBar } from './index'
+
+const mic = vi.hoisted(() => ({
+  cancel: vi.fn(),
+  start: vi.fn(async options => options.onPcmRate(16_000)),
+  stop: vi.fn(async () => ({ audio: new Blob(['clip']) }))
+}))
+
+vi.mock('./hooks/use-mic-recorder', () => ({
+  useMicRecorder: () => ({ handle: mic, levelStore: atom(0), recording: mic.start.mock.calls.length > 0 })
+}))
+vi.mock('@/lib/stt-lease', () => ({ VOICE_INPUT_LEASE: 'voice', syncSttLease: vi.fn(async () => true) }))
 
 const state: ChatBarState = {
   model: { canSwitch: false, model: '', provider: '' },
@@ -33,7 +49,7 @@ function useRuntime() {
   })
 }
 
-function Harness({ disabled = false, sessionId = 'rt-1' }: { disabled?: boolean; sessionId?: string }) {
+function Harness({ disabled = false, sessionId = 'rt-1', ...props }: Partial<ChatBarProps>) {
   const runtime = useRuntime()
 
   return (
@@ -48,6 +64,7 @@ function Harness({ disabled = false, sessionId = 'rt-1' }: { disabled?: boolean;
             onSubmit={vi.fn(async () => true)}
             sessionId={sessionId}
             state={state}
+            {...props}
           />
         </I18nProvider>
       </MemoryRouter>
@@ -67,11 +84,60 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
+  vi.clearAllMocks()
+  clearQueuedPrompts('dictation')
   $gatewayState.set('idle')
   $shellChoice.set(null)
   setInterfaceMode('simple')
   $approvalModes.set({})
   $gatewayState.set('idle')
+})
+
+it.each(['Send', 'Queue message'])('%s takes the live words exactly once', async action => {
+  const busy = action === 'Queue message'
+  const final = Promise.withResolvers<string>()
+  const stop = vi.fn(() => final.promise)
+  const onSubmit = vi.fn(async (_text: string) => true)
+  const transcribe = vi.fn(async () => 'late clip')
+  vi.spyOn(sttGate, 'readOwnerSttGate').mockResolvedValue('on')
+  vi.spyOn(voiceConfig, 'fetchVoiceClientConfigFor').mockResolvedValue({
+    stt: { mode: 'relay', streaming: true },
+    tts: { mode: 'relay' }
+  })
+  const open = vi
+    .spyOn(voiceStream, 'openDictationStream')
+    .mockResolvedValue({ cancel: vi.fn(), pushAudio: vi.fn(), stop })
+  $shellChoice.set(true)
+  const { container } = render(
+    <Harness busy={busy} onSubmit={onSubmit} onTranscribeAudio={transcribe} sessionId="dictation" />
+  )
+  const editor = container.querySelector<HTMLElement>(`[data-slot="${RICH_INPUT_SLOT}"]`)!
+  fireEvent.click(screen.getByRole('button', { name: 'Dictate' }))
+  await waitFor(() => expect(open).toHaveBeenCalledOnce())
+  act(() => open.mock.calls[0]![2]!('live words'))
+
+  if (busy) {
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: action }))
+    expect(getQueuedPrompts('dictation').map(entry => entry.text)).toEqual(['live words'])
+    expect(stop).not.toHaveBeenCalled()
+    expect(onSubmit).not.toHaveBeenCalled()
+  } else {
+    expect(screen.queryByRole('button', { name: action })).not.toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Turn off dictation' }))
+    await waitFor(() => expect(stop).toHaveBeenCalledOnce())
+    editor.textContent = 'typed'
+    fireEvent.input(editor)
+    fireEvent.click(screen.getByRole('button', { name: action }))
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
+    expect(onSubmit.mock.calls[0]![0]).toBe('typed\nlive words')
+    await act(async () => final.resolve('late final'))
+    expect(editor.textContent).toBe('')
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+  }
+  expect(mic.cancel).toHaveBeenCalledOnce()
+  expect(transcribe).not.toHaveBeenCalled()
 })
 
 describe('portal composer card structure (HADESK-378)', () => {
