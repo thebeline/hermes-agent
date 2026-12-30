@@ -37,14 +37,14 @@ interface VoiceRecorderOptions {
  */
 interface Dictation {
   partial: string
+  capture: AbortController
   opening?: Promise<void>
   stopping?: Promise<void>
   owner: ResolvedOwner
   warmup: Promise<void>
   /** Live STT session (stt.streaming): resolves to null when the host has no live wire. */
   live?: () => Promise<DictationStreamSession | null>
-  /** False once audio captured before the live session opened overflowed its buffer: the live
-   *  text misses those words, so the recorded clip is transcribed instead. */
+  /** Overflow or a reconnect leaves only the recorded clip with the whole take. */
   liveComplete?: () => boolean
 }
 
@@ -110,6 +110,7 @@ export function useVoiceRecorder({
       dictationRef.current = null
 
       if (dictation) {
+        dictation.capture.abort()
         void syncSttLease(VOICE_INPUT_LEASE, false, dictation.owner)
         void dictation.live?.().then(session => session?.cancel())
       }
@@ -124,6 +125,7 @@ export function useVoiceRecorder({
       return Promise.resolve()
     }
 
+    dictation.capture.abort()
     dictation.stopping ??= stopTake(dictation, andSend, quiet)
 
     return dictation.stopping
@@ -245,6 +247,7 @@ export function useVoiceRecorder({
   // engine held. Released to the owner that acquired it. The backend keeps the
   // shared model resident regardless.
   const finish = (dictation: Dictation) => {
+    dictation.capture.abort()
     dictationRef.current = null
     onDictationChange?.(false)
     setPartial('')
@@ -264,7 +267,7 @@ export function useVoiceRecorder({
     }
 
     const owner = resolveOwnerNow(ownerRef.current)
-    const dictation: Dictation = { owner, partial: '', warmup: Promise.resolve() }
+    const dictation: Dictation = { capture: new AbortController(), owner, partial: '', warmup: Promise.resolve() }
     const stream = liveStream(dictation)
     dictation.live = stream.session
     dictation.liveComplete = stream.complete
@@ -341,7 +344,7 @@ export function useVoiceRecorder({
   // (bounded) and flushed, so the first words reach the provider too. `session()` is null when the
   // host has no live wire, or when the meter never reported a rate (no PCM tap this take).
   const liveStream = (dictation: Dictation) => {
-    const { owner } = dictation
+    const { capture, owner } = dictation
     let session: DictationStreamSession | null = null
     let settled = false
     let overflowed = false
@@ -367,7 +370,7 @@ export function useVoiceRecorder({
         const stt = gate === 'on' ? config?.stt : undefined
         const opened =
           stt?.streaming || stt?.preview
-            ? await openDictationStream(owner, sampleRate, onPartial, 'dictation', !stt.streaming)
+            ? await openDictationStream(owner, sampleRate, onPartial, 'dictation', !stt.streaming, capture.signal)
             : null
         for (const chunk of opened ? buffered : []) {
           opened!.pushAudio(chunk)
@@ -391,7 +394,12 @@ export function useVoiceRecorder({
       }
     }
 
-    return { complete: () => !overflowed, open, push, session: () => opening ?? Promise.resolve(null) }
+    return {
+      complete: () => !overflowed && !session?.interrupted,
+      open,
+      push,
+      session: () => opening ?? Promise.resolve(null)
+    }
   }
 
   // Dismiss a take without transcribing it (the strip's × and Esc). The mic closes, the audio is

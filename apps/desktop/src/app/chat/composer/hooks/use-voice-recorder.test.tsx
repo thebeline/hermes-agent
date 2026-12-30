@@ -4,6 +4,7 @@ import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { I18nProvider } from '@/i18n'
+import { readOwnerSttGate } from '@/lib/stt-gate'
 
 import { useVoiceRecorder } from './use-voice-recorder'
 
@@ -37,7 +38,11 @@ vi.mock('@/lib/stt-lease', () => ({
   syncSttLease: vi.fn().mockResolvedValue(true)
 }))
 
-vi.mock('@/lib/voice-client-direct', () => ({ fetchVoiceClientConfigFor: vi.fn().mockResolvedValue(null) }))
+vi.mock('@/lib/voice-client-direct', () => ({ fetchVoiceClientConfigFor: async () => ({ stt: { streaming: true } }) }))
+vi.mock('@/lib/stt-gate', () => ({ readOwnerSttGate: vi.fn(async () => 'on') }))
+vi.mock('@/lib/sibling-ws-url', () => ({
+  resolveSiblingWsUrl: async () => 'ws://localhost/api/audio/transcribe-stream'
+}))
 
 function wrapper({ children }: { children: ReactNode }) {
   return (
@@ -77,9 +82,132 @@ beforeEach(() => {
   })
 })
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
+
+function fakeSockets(autoOpen = true) {
+  const sockets: Socket[] = []
+  class Socket {
+    static OPEN = 1
+    readyState = 0
+    bufferedAmount = 0
+    send = vi.fn()
+    onopen?: () => void
+    onclose?: () => void
+    onmessage?: (event: { data: string }) => void
+    constructor() {
+      sockets.push(this)
+      if (autoOpen) {
+        queueMicrotask(() => this.open())
+      }
+    }
+    open() {
+      this.readyState = 1
+      this.onopen?.()
+    }
+    close() {
+      this.readyState = 3
+      this.onclose?.()
+    }
+    partial(text: string) {
+      this.onmessage?.({ data: JSON.stringify({ type: 'partial', text }) })
+    }
+  }
+  vi.stubGlobal('WebSocket', Socket)
+
+  return sockets
+}
 
 describe('useVoiceRecorder', () => {
+  it.each(['mic stopping', 'socket opening'])('Stop drains the first wire: %s', async phase => {
+    const sockets = fakeSockets(phase === 'mic stopping')
+    const stopping = Promise.withResolvers<{ audio: Blob }>()
+    mic.handle.stop.mockReturnValueOnce(stopping.promise)
+    const onTranscript = vi.fn()
+    const onTranscribeAudio = vi.fn().mockResolvedValue('clip')
+    const { result } = mount({ onTranscript, onTranscribeAudio })
+    await act(async () => result.current.dictate())
+    const { onPcmRate, onPcm } = mic.handle.start.mock.calls[0]![0]
+    await act(async () => onPcmRate(16_000))
+    const socket = sockets[0]!
+    const first = new ArrayBuffer(4)
+    const last = new ArrayBuffer(8)
+    onPcm(first)
+    act(() => result.current.dictate())
+    expect(mic.handle.stop).toHaveBeenCalledOnce()
+    onPcm(last)
+    await act(async () => stopping.resolve({ audio: new Blob(['take']) }))
+    if (phase === 'socket opening') {
+      await act(async () => socket.open())
+    }
+    expect(socket.send.mock.calls).toEqual([
+      [JSON.stringify({ sample_rate: 16_000 })],
+      [first],
+      [last],
+      [JSON.stringify({ eos: true })]
+    ])
+    await act(async () => socket.onmessage?.({ data: JSON.stringify({ type: 'final', transcript: 'live final' }) }))
+    expect(onTranscript).toHaveBeenCalledExactlyOnceWith('live final')
+    expect(onTranscribeAudio).not.toHaveBeenCalled()
+    expect(socket.readyState).toBe(3)
+  })
+
+  it.each(['close', 'stall', 'stop during backoff'])('recovers live dictation: %s', async loss => {
+    vi.useFakeTimers()
+    const sockets = fakeSockets()
+    vi.mocked(readOwnerSttGate).mockClear()
+    const onTranscript = vi.fn()
+    const clip = new Blob(['whole take'])
+    mic.handle.stop.mockResolvedValueOnce({ audio: clip })
+    const onTranscribeAudio = vi.fn().mockResolvedValue('whole transcript')
+    const { result } = mount({ onTranscript, onTranscribeAudio })
+    await act(async () => result.current.dictate())
+    const { onPcmRate, onPcm } = mic.handle.start.mock.calls[0]![0]
+    await act(async () => onPcmRate(16_000))
+    const first = sockets[0]!
+    act(() => first.partial('before'))
+    const tail = new ArrayBuffer(loss === 'stall' ? 6 * 32_000 : 8)
+    onPcm(new ArrayBuffer(4))
+    onPcm(tail)
+    first.bufferedAmount = tail.byteLength
+    if (loss !== 'stall') {
+      first.close()
+    }
+    const gap = new ArrayBuffer(12)
+    onPcm(gap)
+    await act(async () => vi.advanceTimersByTimeAsync(999))
+    expect(sockets).toHaveLength(1)
+    await act(async () => vi.advanceTimersByTimeAsync(1))
+    expect(sockets).toHaveLength(2)
+    expect(first.readyState).toBe(3)
+    expect(readOwnerSttGate).toHaveBeenCalledTimes(2)
+    expect(result.current.voiceActivityState.partial).toBe('before')
+    const next = sockets[1]!
+    const fresh = new ArrayBuffer(16)
+    onPcm(fresh)
+    expect(next.send.mock.calls.slice(1)).toEqual([[tail], [gap], [fresh]])
+    act(() => next.partial('after'))
+    expect(result.current.voiceActivityState.partial).toBe('before after')
+    if (loss === 'stop during backoff') {
+      next.close()
+      for (const delay of [1000, 2000, 4000, 5000]) {
+        vi.mocked(readOwnerSttGate).mockResolvedValueOnce('unchecked')
+        await act(async () => vi.advanceTimersByTimeAsync(delay))
+        expect(sockets).toHaveLength(2)
+      }
+      expect(readOwnerSttGate).toHaveBeenCalledTimes(6)
+    }
+    await act(async () => result.current.dictate())
+    await act(async () => vi.advanceTimersByTimeAsync(6_000))
+    expect(sockets).toHaveLength(2)
+    expect(next.readyState).toBe(3)
+    expect(onTranscribeAudio).toHaveBeenCalledWith(clip, expect.anything())
+    expect(onTranscript).toHaveBeenCalledExactlyOnceWith('whole transcript')
+  })
+
   it('a second stop while the recorder settles leaves the take to the first one', async () => {
     const onTranscript = vi.fn()
     const view = mount({ onTranscribeAudio: vi.fn().mockResolvedValue('Finished dictation'), onTranscript })

@@ -1,6 +1,7 @@
 import { openGatewaySocket } from '@/api/canonical-protocol'
 import type { ResolvedOwner } from '@/hermes'
 import { resolveSiblingWsUrl } from '@/lib/sibling-ws-url'
+import { readOwnerSttGate } from '@/lib/stt-gate'
 
 /**
  * Live dictation STT: mic PCM streams to the host's `/api/audio/transcribe-stream` WebSocket
@@ -29,6 +30,8 @@ export interface DictationStreamSession {
   cancel: () => void
   /** Partials only: the final text is always the recorded clip's. */
   preview?: boolean
+  /** The socket no longer covers the whole recording. */
+  readonly interrupted?: boolean
 }
 
 const OPEN_TIMEOUT_MS = 5_000
@@ -45,8 +48,29 @@ export async function openDictationStream(
   sampleRate: number,
   onPartial?: (text: string) => void,
   purpose: LiveSttPurpose = 'dictation',
-  preview = false
+  preview = false,
+  capture?: AbortSignal
 ): Promise<DictationStreamSession | null> {
+  if (purpose !== 'dictation' || preview) {
+    return openWire(owner, sampleRate, onPartial, purpose, preview)
+  }
+
+  return liveDictation(owner, sampleRate, onPartial, capture)
+}
+
+interface Wire extends DictationStreamSession {
+  buffered: () => number
+  onDrop?: () => void
+}
+
+async function openWire(
+  owner: ResolvedOwner,
+  sampleRate: number,
+  onPartial: ((text: string) => void) | undefined,
+  purpose: LiveSttPurpose,
+  preview: boolean,
+  signal?: AbortSignal
+): Promise<Wire | null> {
   let url: URL
 
   try {
@@ -66,6 +90,10 @@ export async function openDictationStream(
 
   if (preview) {
     url.searchParams.set('mode', 'preview')
+  }
+
+  if (signal?.aborted) {
+    return null
   }
 
   const ws = openGatewaySocket(url.toString())
@@ -118,22 +146,19 @@ export async function openDictationStream(
   }
 
   const opened = await new Promise<boolean>(resolve => {
-    const timer = window.setTimeout(() => resolve(false), OPEN_TIMEOUT_MS)
-
-    ws.onopen = () => {
+    const finish = (ok: boolean) => {
       window.clearTimeout(timer)
-      resolve(true)
+      signal?.removeEventListener('abort', failed)
+      resolve(ok)
     }
-
-    ws.onerror = () => {
-      window.clearTimeout(timer)
-      resolve(false)
-    }
+    const failed = () => finish(false)
+    const timer = window.setTimeout(failed, OPEN_TIMEOUT_MS)
+    signal?.addEventListener('abort', failed)
+    ws.onopen = () => finish(true)
+    ws.onclose = ws.onerror = failed
   })
 
-  ws.onclose = () => settle(new Error('live transcription connection closed'))
-
-  if (!opened || settled) {
+  if (!opened || settled || signal?.aborted) {
     ws.close()
 
     return null
@@ -142,16 +167,15 @@ export async function openDictationStream(
   ws.send(JSON.stringify({ sample_rate: sampleRate }))
 
   const cancel = () => {
-    window.clearTimeout(finalTimer)
-    settled = true
-    pending = null
+    settle('')
     ws.close()
   }
 
   // s16le mono: 2 bytes a sample.
   let room = preview ? PREVIEW_MAX_AUDIO_S * sampleRate * 2 : Infinity
 
-  return {
+  const wire: Wire = {
+    buffered: () => ws.bufferedAmount,
     pushAudio: chunk => {
       if (!settled && ws.readyState === WebSocket.OPEN && chunk.byteLength <= room) {
         room -= chunk.byteLength
@@ -182,5 +206,144 @@ export async function openDictationStream(
       })
     },
     cancel
+  }
+  ws.onclose = () => {
+    const dropped = !settled && !pending
+    settle(new Error('live transcription connection closed'))
+    if (dropped) {
+      wire.onDrop?.()
+    }
+  }
+
+  return wire
+}
+
+// Keep only unflushed PCM on a healthy wire. During a gap, keep the newest minute.
+function audioTail() {
+  const chunks: ArrayBuffer[] = []
+  let bytes = 0
+  const trim = (limit: number) => {
+    while (bytes > limit) {
+      const first = chunks[0]!
+      const drop = Math.min(first.byteLength, bytes - limit)
+      if (drop === first.byteLength) {
+        chunks.shift()
+      } else {
+        chunks[0] = first.slice(drop)
+      }
+      bytes -= drop
+    }
+  }
+
+  return {
+    push(chunk: ArrayBuffer) {
+      chunks.push(chunk)
+      bytes += chunk.byteLength
+    },
+    replay(wire: Wire) {
+      for (const chunk of chunks) {
+        wire.pushAudio(chunk)
+      }
+    },
+    trim
+  }
+}
+
+async function liveDictation(
+  owner: ResolvedOwner,
+  rate: number,
+  onPartial?: (text: string) => void,
+  capture?: AbortSignal
+): Promise<DictationStreamSession | null> {
+  const tail = audioTail()
+  const retries = new AbortController()
+  const bytesPerSecond = rate * 2
+  let timer = 0
+  let delay = 1000
+  let interrupted = false
+  let prefix = ''
+  let latest = ''
+  const partial = (text: string) => {
+    latest = prefix ? `${prefix} ${text}`.trim() : text
+    onPartial?.(latest)
+  }
+  const connect = (signal?: AbortSignal) => openWire(owner, rate, partial, 'dictation', false, signal).catch(() => null)
+  // Stop ends retries, not the first wire: the mic can still deliver PCM until onstop.
+  let wire = await connect()
+  if (!wire || capture?.aborted) {
+    return wire
+  }
+
+  const schedule = () => {
+    if (!retries.signal.aborted) {
+      timer = window.setTimeout(reopen, delay)
+      delay = Math.min(5000, delay * 2)
+    }
+  }
+  const drop = () => {
+    if (!wire || retries.signal.aborted) {
+      return
+    }
+    tail.trim(wire.buffered())
+    wire.cancel()
+    wire = null
+    interrupted = true
+    prefix = latest.trim()
+    schedule()
+  }
+  const reopen = async () => {
+    const gate = await readOwnerSttGate(owner)
+    const next = gate === 'on' && !retries.signal.aborted ? await connect(retries.signal) : null
+    if (!next) {
+      schedule()
+
+      return
+    }
+    if (retries.signal.aborted) {
+      next.cancel()
+
+      return
+    }
+    wire = next
+    wire.onDrop = drop
+    delay = 1000
+    tail.replay(wire)
+  }
+  const endCapture = () => {
+    retries.abort()
+    window.clearTimeout(timer)
+    if (interrupted) {
+      wire?.cancel()
+      wire = null
+    }
+  }
+  wire.onDrop = drop
+  capture?.addEventListener('abort', endCapture, { once: true })
+
+  return {
+    get interrupted() {
+      return interrupted
+    },
+    pushAudio(chunk) {
+      if (wire) {
+        const buffered = wire.buffered()
+        tail.trim(buffered)
+        if (buffered > 5 * bytesPerSecond) {
+          drop()
+        }
+      }
+      tail.push(chunk)
+      tail.trim(60 * bytesPerSecond)
+      wire?.pushAudio(chunk)
+    },
+    stop() {
+      endCapture()
+
+      return wire?.stop() ?? Promise.resolve('')
+    },
+    cancel() {
+      endCapture()
+      wire?.cancel()
+    }
   }
 }
