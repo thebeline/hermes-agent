@@ -39,6 +39,19 @@ const SECOND = new ArrayBuffer(RATE * 2)
 
 afterEach(() => {
   sent.length = 0
+  vi.useRealTimers()
+})
+
+it('rejects at 25 seconds when the host never answers eos', async () => {
+  vi.useFakeTimers()
+  const wire = await openDictationStream(owner, RATE)
+  const rejected = vi.fn()
+  void wire!.stop().catch(rejected)
+  expect(sent.at(-1)).toBe(JSON.stringify({ eos: true }))
+  await vi.advanceTimersByTimeAsync(24_999)
+  expect(rejected).not.toHaveBeenCalled()
+  await vi.advanceTimersByTimeAsync(1)
+  expect(rejected).toHaveBeenCalledExactlyOnceWith(expect.any(Error))
 })
 
 describe('live words preview upload', () => {

@@ -32,6 +32,8 @@ export interface DictationStreamSession {
 }
 
 const OPEN_TIMEOUT_MS = 5_000
+// Allow the host's 20 s provider finalize budget before falling back to the clip.
+const FINAL_TIMEOUT_MS = 25_000
 /** speech/transcription/preview.py `PREVIEW_MAX_AUDIO_S`: the preview's words stop there. */
 export const PREVIEW_MAX_AUDIO_S = 30
 
@@ -70,6 +72,7 @@ export async function openDictationStream(
   ws.binaryType = 'arraybuffer'
 
   let settled = false
+  let finalTimer = 0
   let failure: Error | null = null
   let pending: { reject: (error: Error) => void; resolve: (text: string) => void } | null = null
 
@@ -79,6 +82,7 @@ export async function openDictationStream(
     }
 
     settled = true
+    window.clearTimeout(finalTimer)
 
     if (typeof outcome !== 'string') {
       failure = outcome
@@ -138,6 +142,7 @@ export async function openDictationStream(
   ws.send(JSON.stringify({ sample_rate: sampleRate }))
 
   const cancel = () => {
+    window.clearTimeout(finalTimer)
     settled = true
     pending = null
     ws.close()
@@ -169,6 +174,10 @@ export async function openDictationStream(
         }
 
         pending = { reject, resolve }
+        finalTimer = window.setTimeout(() => {
+          settle(new Error('live transcription timed out'))
+          ws.close()
+        }, FINAL_TIMEOUT_MS)
         ws.send(JSON.stringify({ eos: true }))
       })
     },

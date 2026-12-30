@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { I18nProvider } from '@/i18n'
 import { openDictationStream } from '@/lib/voice-stream'
+import { notifyError } from '@/store/notifications'
 
 import { useVoiceRecorder } from './use-voice-recorder'
 
@@ -135,6 +136,38 @@ describe('dictation on/off', () => {
       expect(openDictationStream).not.toHaveBeenCalled()
       expect(onTranscript).not.toHaveBeenCalled()
       view.unmount()
+    }
+  })
+
+  it.each(['rejected', 'empty', 'no clip', 'mic error'])('keeps the latest words in the draft: %s', async outcome => {
+    vi.mocked(notifyError).mockClear()
+    const error = new Error(outcome)
+    if (outcome === 'no clip') {
+      rig.handle.stop.mockResolvedValueOnce(null)
+    }
+    const transcribe = outcome === 'rejected' ? vi.fn().mockRejectedValue(error) : vi.fn().mockResolvedValue('')
+    const { onTranscript, onTranscriptAndSend, view } = mount(transcribe)
+
+    await act(async () => view.result.current.dictate())
+    act(() => {
+      rig.partial!('book')
+      rig.partial!('book a table')
+      if (outcome === 'mic error') {
+        rig.handle.start.mock.calls[0]![0].onError(error)
+      } else if (outcome === 'empty') {
+        view.result.current.dictate()
+      } else {
+        view.result.current.stopAndSend()
+      }
+    })
+    await waitFor(() => expect(view.result.current.voiceStatus).toBe('idle'))
+    expect(onTranscript).toHaveBeenCalledExactlyOnceWith('book a table')
+    expect(onTranscriptAndSend).not.toHaveBeenCalled()
+    expect(rig.notify).not.toHaveBeenCalled()
+    if (outcome === 'rejected' || outcome === 'mic error') {
+      expect(notifyError).toHaveBeenCalledWith(error, expect.any(String))
+    } else {
+      expect(notifyError).not.toHaveBeenCalled()
     }
   })
 

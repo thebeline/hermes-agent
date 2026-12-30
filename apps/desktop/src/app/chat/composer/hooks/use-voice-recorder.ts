@@ -36,6 +36,7 @@ interface VoiceRecorderOptions {
  * across backends. `warmup` settles when that mic-open warm-up settled.
  */
 interface Dictation {
+  partial: string
   opening?: Promise<void>
   stopping?: Promise<void>
   owner: ResolvedOwner
@@ -128,6 +129,13 @@ export function useVoiceRecorder({
     return dictation.stopping
   }
 
+  // A partial may be incomplete: even stop-and-send leaves it for review.
+  const keepPartial = ({ partial }: Dictation) => {
+    if (partial) {
+      onTranscript(partial)
+    }
+  }
+
   // `quiet`: a take turned off for another reason (a call starting) says nothing about silence.
   const stopTake = async (dictation: Dictation, andSend: boolean, quiet: boolean) => {
     const live = () => dictationRef.current === dictation
@@ -145,6 +153,12 @@ export function useVoiceRecorder({
     // composers. Stop-and-send is the one path that still acts on an empty transcript (it sends
     // whatever the person already typed); plain stop just closes silently.
     const settle = (text: string) => {
+      if (!text && dictation.partial) {
+        onTranscript(dictation.partial)
+
+        return
+      }
+
       if (andSend) {
         onTranscriptAndSend?.(text)
 
@@ -188,7 +202,7 @@ export function useVoiceRecorder({
         return
       }
 
-      if (!transcript && !quiet) {
+      if (!transcript && !dictation.partial && !quiet) {
         notify({ kind: 'warning', title: voiceCopy.noSpeechDetected, message: voiceCopy.tryRecordingAgain })
       }
 
@@ -196,6 +210,7 @@ export function useVoiceRecorder({
     } catch (error) {
       if (live()) {
         notifyError(error, voiceCopy.transcriptionFailed)
+        keepPartial(dictation)
       }
     } finally {
       if (live()) {
@@ -245,9 +260,10 @@ export function useVoiceRecorder({
     }
 
     const owner = resolveOwnerNow(ownerRef.current)
-    let dictation: Dictation
-    const stream = liveStream(owner, () => dictationRef.current === dictation)
-    dictation = { live: stream.session, liveComplete: stream.complete, owner, warmup: Promise.resolve() }
+    const dictation: Dictation = { owner, partial: '', warmup: Promise.resolve() }
+    const stream = liveStream(dictation)
+    dictation.live = stream.session
+    dictation.liveComplete = stream.complete
     dictationRef.current = dictation
     onDictationChange?.(true)
 
@@ -260,6 +276,7 @@ export function useVoiceRecorder({
         onError: error => {
           if (dictationRef.current === dictation) {
             clearTimers()
+            keepPartial(dictation)
             finish(dictation)
             setVoiceStatus('idle')
           }
@@ -319,7 +336,8 @@ export function useVoiceRecorder({
   // Live dictation plumbing for one take: chunks captured before the socket opens are buffered
   // (bounded) and flushed, so the first words reach the provider too. `session()` is null when the
   // host has no live wire, or when the meter never reported a rate (no PCM tap this take).
-  const liveStream = (owner: ResolvedOwner, isActive: () => boolean) => {
+  const liveStream = (dictation: Dictation) => {
+    const { owner } = dictation
     let session: DictationStreamSession | null = null
     let settled = false
     let overflowed = false
@@ -327,7 +345,8 @@ export function useVoiceRecorder({
     let opening: Promise<DictationStreamSession | null> | null = null
 
     const onPartial = (text: string) => {
-      if (isActive()) {
+      if (dictationRef.current === dictation) {
+        dictation.partial = text.trim()
         setPartial(text)
       }
     }
